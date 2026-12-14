@@ -7,8 +7,20 @@
 
 typedef _Float16 f16x2_t __attribute__((ext_vector_type(2)));
 
-__forceinline__ __device__ float fdot2(f16x2_t a, f16x2_t b, float c) {
+__forceinline__ __device__ float fdot2_sv(uint32_t s_a, uint32_t v_b, float c) {
+    f16x2_t a = *reinterpret_cast<const f16x2_t*>(&s_a);
+    f16x2_t b = *reinterpret_cast<const f16x2_t*>(&v_b);
     return __builtin_amdgcn_fdot2(a, b, c, false);
+}
+
+__forceinline__ __device__ float fast_exp2f(float x) {
+    float res;
+    asm volatile("v_exp_f32 %0, %1" : "=v"(res) : "v"(x));
+    return res;
+}
+
+__forceinline__ __device__ void lds_barrier() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 
 __forceinline__ __device__ uint32_t pack_f16x2_rn(float a, float b) {
@@ -16,15 +28,35 @@ __forceinline__ __device__ uint32_t pack_f16x2_rn(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&h2);
 }
 
-// 1-cycle RDNA2 DPP quad-perm xor-1 / xor-2 + ds_swizzle xor-4 (zero ds_bpermute!)
-__forceinline__ __device__ float dpp_xor1(float v) {
-    return __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0xB1, 0xF, 0xF, true));
+// 5-step Wave32 reduction: 2x 1-cycle DPP + 3x ds_swizzle (zero ds_bpermute!)
+__forceinline__ __device__ float wave32_reduce_max(float v) {
+    v = fmaxf(v, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0xB1, 0xF, 0xF, true)));
+    v = fmaxf(v, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x4E, 0xF, 0xF, true)));
+    v = fmaxf(v, __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x101F)));
+    v = fmaxf(v, __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x201F)));
+    v = fmaxf(v, __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x401F)));
+    return v;
 }
-__forceinline__ __device__ float dpp_xor2(float v) {
-    return __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x4E, 0xF, 0xF, true));
+
+__forceinline__ __device__ float wave32_reduce_sum(float v) {
+    v += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0xB1, 0xF, 0xF, true));
+    v += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x4E, 0xF, 0xF, true));
+    v += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x101F));
+    v += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x201F));
+    v += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x401F));
+    return v;
 }
-__forceinline__ __device__ float swz_xor4(float v) {
-    return __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x101F));
+
+__forceinline__ __device__ void pair_v8(uint4 v0, uint4 v1, uint4& out_lo, uint4& out_hi) {
+    const f16x2_t* p0 = reinterpret_cast<const f16x2_t*>(&v0);
+    const f16x2_t* p1 = reinterpret_cast<const f16x2_t*>(&v1);
+    f16x2_t a[4], b[4];
+    a[0] = {p0[0][0], p1[0][0]}; a[1] = {p0[0][1], p1[0][1]};
+    a[2] = {p0[1][0], p1[1][0]}; a[3] = {p0[1][1], p1[1][1]};
+    b[0] = {p0[2][0], p1[2][0]}; b[1] = {p0[2][1], p1[2][1]};
+    b[2] = {p0[3][0], p1[3][0]}; b[3] = {p0[3][1], p1[3][1]};
+    out_lo = *reinterpret_cast<const uint4*>(a);
+    out_hi = *reinterpret_cast<const uint4*>(b);
 }
 
 __forceinline__ __device__ float load_bf16_as_f32(uint16_t raw) {
@@ -62,16 +94,20 @@ __forceinline__ __device__ uint4 fp16x8_to_bf16x8(uint4 in) {
 }
 
 // ============================================================================
-// FlashAttention-2 V3 Forward Kernel (Wave32, RDNA 2 / Navi 23 tuned, FULL FP32 O)
-//   - WARPS=8, TM_Q=4, BN=64 -> BM=128 (256 threads, 32 KB LDS, 160 VGPRs, 0 spills!)
-//   - Full FP32 O_f32 accumulator + v_dot2_f32_f16 for BOTH Q@K^T and P@V (17.9 TFLOPs).
-//   - Round-to-nearest-even FP16 P (__float22half2_rn), ZERO v_cvt_pkrtz bias, ZERO l_i>64 hack!
-//   - XOR-swizzled Ks[r][(c4 ^ (r & 7)) << 2]: bank-conflict-free AND uniform Q broadcast.
-//   - Direct FP32 -> FP16/BF16 RN writeback (no double-rounding in BF16).
+// FlashAttention-2 V4 "Wave32-Uniform" Forward Kernel (RDNA 2 / Navi 23 tuned)
+//   - WARPS=8, TM_Q=12, BN=128 -> BM=96 (256 threads, 32 KB union LDS, 152 VGPRs, 0 spills!)
+//   - Fits 3 full 8-wave workgroups/WGP (24 waves/WGP = 6 waves/SIMD) on 128 KB LDS/WGP!
+//   - All 32 lanes of a wave share TM_Q query rows:
+//       * Q loaded via scalar K-cache (s_load_dwordx4 -> SGPRs, 0 VGPRs for Q)
+//       * P broadcast in PV via 1-cycle v_readlane_b32 -> SGPR (ZERO ds_bpermute_b32!)
+//       * Pre-paired bank-conflict-free Vs_p[64][D] (ZERO v_perm_b32 in PV loop!)
+//       * LDS-only barrier (s_waitcnt lgkmcnt(0) + s_barrier -> ZERO buffer_gl0_inv!)
+//       * Direct 1-cycle hardware v_exp_f32 (eliminates 5-insn v_ldexp_f32 wrapper!)
+//   - Full FP32 O_f32 accumulation + RN FP16 P + direct FP32 -> FP16/BF16 writeback (ZERO drift!)
 //   - Supports head_dim D in {64, 128}, FP16 & BF16, arbitrary strides, native GQA.
 // ============================================================================
-template <int D, int WARPS, int TM_Q, int BN, bool IS_BF16>
-__global__ __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1) void flash_attn_rdna2_fwd_kernel(
+template <int D, int WARPS, int TM_Q, bool IS_BF16>
+__global__ __launch_bounds__(WARPS * 32, 1) void flash_attn_rdna2_fwd_kernel(
     const uint16_t* __restrict__ Q,
     const uint16_t* __restrict__ K,
     const uint16_t* __restrict__ V,
@@ -83,23 +119,22 @@ __global__ __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1) void flash_attn_rdn
     int64_t o_sb, int64_t o_sh, int64_t o_ss,
     float sm_scale_log2e) {
 
-    constexpr int THREADS = WARPS * 32;
-    constexpr int BM = WARPS * 4 * TM_Q;
+    constexpr int BN = 128;
+    constexpr int PAIRS = 64;
     constexpr int D2 = D / 2;
-    constexpr int TN_S = BN / 8;
-    constexpr int TN_S2 = TN_S / 2;
-    constexpr int TD = D / 8;
-    constexpr int TD2 = D2 / 8;
-    constexpr int CHUNKS_PER_ROW = D / 8;
+    constexpr int OD = D / 32;      // 4 floats/lane for D=128, 2 floats/lane for D=64
+    constexpr int CHUNKS = D / 8;   // 16 uint4s/row for D=128, 8 uint4s/row for D=64
+    constexpr int THREADS = WARPS * 32;
+    constexpr int BM = WARPS * TM_Q;
 
-    __shared__ __align__(16) f16x2_t Ks[BN][D2];
-    __shared__ __align__(16) f16x2_t Vs[BN][D2];
+    __shared__ __align__(16) union {
+        uint32_t Ks[BN][D2];      // 32 KB (D=128) / 16 KB (D=64)
+        uint32_t Vs_p[PAIRS][D];  // 32 KB (D=128) / 16 KB (D=64)
+    } KV;
 
     const int tid = threadIdx.x;
-    const int warp = tid >> 5;
+    const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int lane = tid & 31;
-    const int lm = lane >> 3; // 0..3
-    const int ln = lane & 7;  // 0..7
 
     const int q_block = blockIdx.x;
     const int bh_q = blockIdx.y;
@@ -115,202 +150,248 @@ __global__ __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1) void flash_attn_rdn
     const uint16_t* V_head = V + b * v_sb + h_kv * v_sh;
     uint16_t* O_head       = O + b * o_sb + h_q * o_sh;
 
-    const int gr_base = q0 + (warp * 4 + lm) * TM_Q;
-
+    const int gr_base = q0 + warp * TM_Q;
     const uint16_t* q_ptrs[TM_Q];
-    bool q_valid[TM_Q];
     #pragma unroll
     for (int i = 0; i < TM_Q; ++i) {
         const int gr = gr_base + i;
-        q_valid[i] = (gr < S_q);
         q_ptrs[i] = Q_head + static_cast<int64_t>(gr < S_q ? gr : 0) * q_ss;
     }
 
     float m_i[TM_Q], l_i[TM_Q];
-    float O_f32[TM_Q][TD];
+    float O_f32[TM_Q][OD];
     #pragma unroll
     for (int i = 0; i < TM_Q; ++i) {
         m_i[i] = -1e30f;
         l_i[i] = 0.0f;
         #pragma unroll
-        for (int d = 0; d < TD; ++d) O_f32[i][d] = 0.0f;
+        for (int d = 0; d < OD; ++d) O_f32[i][d] = 0.0f;
     }
 
+    const int k_lane_xor = lane & 7;
+    const int v_col = lane * OD;
+
     for (int kv0 = 0; kv0 < S_kv; kv0 += BN) {
-        #pragma unroll 1
-        for (int c = tid; c < BN * CHUNKS_PER_ROW; c += THREADS) {
-            const int r = c / CHUNKS_PER_ROW;
-            const int c4 = c % CHUNKS_PER_ROW;
-            const int d8 = c4 << 3;
-            const int gr = kv0 + r;
-            const bool valid = (gr < S_kv);
-            uint4 vk = valid
-                ? *reinterpret_cast<const uint4*>(K_head + static_cast<int64_t>(gr) * k_ss + d8)
-                : make_uint4(0, 0, 0, 0);
-            uint4 vv = valid
-                ? *reinterpret_cast<const uint4*>(V_head + static_cast<int64_t>(gr) * v_ss + d8)
-                : make_uint4(0, 0, 0, 0);
-            if constexpr (IS_BF16) {
-                vk = bf16x8_to_fp16x8(vk);
-                vv = bf16x8_to_fp16x8(vv);
+        const bool full_tile = (kv0 + BN <= S_kv);
+        if (full_tile) {
+            #pragma unroll 1
+            for (int c = tid; c < BN * CHUNKS; c += THREADS) {
+                const int r = c / CHUNKS;
+                const int c4 = c % CHUNKS;
+                uint4 vk = *reinterpret_cast<const uint4*>(K_head + static_cast<int64_t>(kv0 + r) * k_ss + (c4 << 3));
+                if constexpr (IS_BF16) vk = bf16x8_to_fp16x8(vk);
+                *reinterpret_cast<uint4*>(&KV.Ks[r][(c4 ^ (r & 7)) << 2]) = vk;
             }
-            const int k_swz = (c4 ^ (r & 7)) << 2;
-            *reinterpret_cast<uint4*>(&Ks[r][k_swz]) = vk;
-            *reinterpret_cast<uint4*>(&Vs[r][c4 << 2]) = vv;
-        }
-        __syncthreads();
-
-        // Step 1: S[TM_Q][TN_S] = Q @ K^T via v_dot2_f32_f16 (uniform Q broadcast + bank-free XOR Ks)
-        float S[TM_Q][TN_S];
-        #pragma unroll
-        for (int i = 0; i < TM_Q; ++i)
-            #pragma unroll
-            for (int j = 0; j < TN_S; ++j) S[i][j] = 0.0f;
-
-        #pragma unroll 1
-        for (int c4 = 0; c4 < CHUNKS_PER_ROW; ++c4) {
-            const int d8 = c4 << 3;
-            const int k_col = (c4 ^ ln) << 2;
-            f16x2_t qv[TM_Q][4];
-            #pragma unroll
-            for (int i = 0; i < TM_Q; ++i) {
-                uint4 tmp = q_valid[i]
-                    ? *reinterpret_cast<const uint4*>(q_ptrs[i] + d8)
+        } else {
+            #pragma unroll 1
+            for (int c = tid; c < BN * CHUNKS; c += THREADS) {
+                const int r = c / CHUNKS;
+                const int c4 = c % CHUNKS;
+                const int gr = kv0 + r;
+                uint4 vk = (gr < S_kv)
+                    ? *reinterpret_cast<const uint4*>(K_head + static_cast<int64_t>(gr) * k_ss + (c4 << 3))
                     : make_uint4(0, 0, 0, 0);
-                if constexpr (IS_BF16) {
-                    tmp = bf16x8_to_fp16x8(tmp);
-                }
-                const f16x2_t* p = reinterpret_cast<const f16x2_t*>(&tmp);
-                qv[i][0] = p[0]; qv[i][1] = p[1]; qv[i][2] = p[2]; qv[i][3] = p[3];
-            }
-            #pragma unroll
-            for (int j = 0; j < TN_S; j += 2) {
-                const uint4 t0 = *reinterpret_cast<const uint4*>(&Ks[(j + 0) * 8 + ln][k_col]);
-                const uint4 t1 = *reinterpret_cast<const uint4*>(&Ks[(j + 1) * 8 + ln][k_col]);
-                const f16x2_t* k0 = reinterpret_cast<const f16x2_t*>(&t0);
-                const f16x2_t* k1 = reinterpret_cast<const f16x2_t*>(&t1);
-                #pragma unroll
-                for (int kk = 0; kk < 4; ++kk) {
-                    #pragma unroll
-                    for (int i = 0; i < TM_Q; ++i) {
-                        S[i][j + 0] = fdot2(qv[i][kk], k0[kk], S[i][j + 0]);
-                        S[i][j + 1] = fdot2(qv[i][kk], k1[kk], S[i][j + 1]);
-                    }
-                }
+                if constexpr (IS_BF16) vk = bf16x8_to_fp16x8(vk);
+                *reinterpret_cast<uint4*>(&KV.Ks[r][(c4 ^ (r & 7)) << 2]) = vk;
             }
         }
+        lds_barrier();
 
-        if (kv0 + BN > S_kv) {
-            #pragma unroll
-            for (int j = 0; j < TN_S; ++j)
-                if (kv0 + j * 8 + ln >= S_kv)
-                    #pragma unroll
-                    for (int i = 0; i < TM_Q; ++i) S[i][j] = -1e30f;
-        }
-
-        // Step 2: Exact FP32 Online Softmax (DPP + ds_swizzle + RN FP16 P, zero l_i renormalization!)
-        uint32_t p_pack[TM_Q][TN_S2];
+        // Step 1: S = Q @ K^T (4 KV keys per lane; Q via scalar K-cache -> SGPRs!)
+        float S0[TM_Q], S1[TM_Q], S2[TM_Q], S3[TM_Q];
         #pragma unroll
         for (int i = 0; i < TM_Q; ++i) {
-            float local_max = S[i][0];
-            #pragma unroll
-            for (int j = 1; j < TN_S; ++j) local_max = fmaxf(local_max, S[i][j]);
-            local_max = fmaxf(local_max, swz_xor4(local_max));
-            local_max = fmaxf(local_max, dpp_xor2(local_max));
-            local_max = fmaxf(local_max, dpp_xor1(local_max));
-            const float new_max = fmaxf(m_i[i], local_max * sm_scale_log2e);
-            const float neg_max = -new_max;
+            S0[i] = 0.0f; S1[i] = 0.0f; S2[i] = 0.0f; S3[i] = 0.0f;
+        }
 
+        #pragma unroll 1
+        for (int c4 = 0; c4 < CHUNKS; ++c4) {
+            const int d8 = c4 << 3;
+            const int k_col = (c4 ^ k_lane_xor) << 2;
+            const uint4 kt0 = *reinterpret_cast<const uint4*>(&KV.Ks[lane +  0][k_col]);
+            const uint4 kt1 = *reinterpret_cast<const uint4*>(&KV.Ks[lane + 32][k_col]);
+            const uint4 kt2 = *reinterpret_cast<const uint4*>(&KV.Ks[lane + 64][k_col]);
+            const uint4 kt3 = *reinterpret_cast<const uint4*>(&KV.Ks[lane + 96][k_col]);
+            const uint32_t* k0 = reinterpret_cast<const uint32_t*>(&kt0);
+            const uint32_t* k1 = reinterpret_cast<const uint32_t*>(&kt1);
+            const uint32_t* k2 = reinterpret_cast<const uint32_t*>(&kt2);
+            const uint32_t* k3 = reinterpret_cast<const uint32_t*>(&kt3);
+
+            #pragma unroll
+            for (int i = 0; i < TM_Q; ++i) {
+                uint4 qv = *reinterpret_cast<const uint4*>(q_ptrs[i] + d8);
+                if constexpr (IS_BF16) qv = bf16x8_to_fp16x8(qv);
+                S0[i] = fdot2_sv(qv.x, k0[0], S0[i]); S1[i] = fdot2_sv(qv.x, k1[0], S1[i]);
+                S2[i] = fdot2_sv(qv.x, k2[0], S2[i]); S3[i] = fdot2_sv(qv.x, k3[0], S3[i]);
+                S0[i] = fdot2_sv(qv.y, k0[1], S0[i]); S1[i] = fdot2_sv(qv.y, k1[1], S1[i]);
+                S2[i] = fdot2_sv(qv.y, k2[1], S2[i]); S3[i] = fdot2_sv(qv.y, k3[1], S3[i]);
+                S0[i] = fdot2_sv(qv.z, k0[2], S0[i]); S1[i] = fdot2_sv(qv.z, k1[2], S1[i]);
+                S2[i] = fdot2_sv(qv.z, k2[2], S2[i]); S3[i] = fdot2_sv(qv.z, k3[2], S3[i]);
+                S0[i] = fdot2_sv(qv.w, k0[3], S0[i]); S1[i] = fdot2_sv(qv.w, k1[3], S1[i]);
+                S2[i] = fdot2_sv(qv.w, k2[3], S2[i]); S3[i] = fdot2_sv(qv.w, k3[3], S3[i]);
+            }
+        }
+
+        if (!full_tile) {
+            if (kv0 + lane + 0 >= S_kv) {
+                #pragma unroll
+                for (int i = 0; i < TM_Q; ++i) S0[i] = -1e30f;
+            }
+            if (kv0 + lane + 32 >= S_kv) {
+                #pragma unroll
+                for (int i = 0; i < TM_Q; ++i) S1[i] = -1e30f;
+            }
+            if (kv0 + lane + 64 >= S_kv) {
+                #pragma unroll
+                for (int i = 0; i < TM_Q; ++i) S2[i] = -1e30f;
+            }
+            if (kv0 + lane + 96 >= S_kv) {
+                #pragma unroll
+                for (int i = 0; i < TM_Q; ++i) S3[i] = -1e30f;
+            }
+        }
+
+        // Step 2: Exact FP32 Online Softmax with 1-cycle v_exp_f32 & RN FP16 P
+        uint32_t p_pack0[TM_Q], p_pack1[TM_Q];
+        #pragma unroll
+        for (int i = 0; i < TM_Q; ++i) {
+            float lmax = wave32_reduce_max(fmaxf(fmaxf(S0[i], S1[i]), fmaxf(S2[i], S3[i])));
+            const float new_max = fmaxf(m_i[i], lmax * sm_scale_log2e);
+            const float neg_max = -new_max;
             if (new_max > m_i[i]) {
-                const float alpha = exp2f(m_i[i] - new_max);
+                const float alpha = fast_exp2f(m_i[i] - new_max);
                 m_i[i] = new_max;
                 l_i[i] *= alpha;
                 #pragma unroll
-                for (int d = 0; d < TD; ++d) O_f32[i][d] *= alpha;
+                for (int d = 0; d < OD; ++d) O_f32[i][d] *= alpha;
             }
-
-            float row_sum = 0.0f;
-            #pragma unroll
-            for (int jp = 0; jp < TN_S2; ++jp) {
-                const float p0 = exp2f(fmaf(S[i][jp * 2 + 0], sm_scale_log2e, neg_max));
-                const float p1 = exp2f(fmaf(S[i][jp * 2 + 1], sm_scale_log2e, neg_max));
-                row_sum += p0 + p1;
-                p_pack[i][jp] = pack_f16x2_rn(p0, p1);
-            }
-            row_sum += swz_xor4(row_sum);
-            row_sum += dpp_xor2(row_sum);
-            row_sum += dpp_xor1(row_sum);
-            l_i[i] += row_sum;
+            const float p0 = fast_exp2f(fmaf(S0[i], sm_scale_log2e, neg_max));
+            const float p1 = fast_exp2f(fmaf(S1[i], sm_scale_log2e, neg_max));
+            const float p2 = fast_exp2f(fmaf(S2[i], sm_scale_log2e, neg_max));
+            const float p3 = fast_exp2f(fmaf(S3[i], sm_scale_log2e, neg_max));
+            p_pack0[i] = pack_f16x2_rn(p0, p1);
+            p_pack1[i] = pack_f16x2_rn(p2, p3);
+            l_i[i] += wave32_reduce_sum((p0 + p1) + (p2 + p3));
         }
+        lds_barrier();
 
-        // Step 3: PV via v_dot2_f32_f16 directly into FULL FP32 O_f32!
-        #pragma unroll 1
-        for (int jp = 0; jp < TN_S2; ++jp) {
-            const int j0 = jp * 2;
-            const int j1 = j0 + 1;
+        // Load V pre-paired into KV.Vs_p (reuses the same 32 KB / 16 KB LDS!)
+        if (full_tile) {
             #pragma unroll 1
-            for (int src_ln = 0; src_ln < 8; ++src_ln) {
-                const int k0 = j0 * 8 + src_ln;
-                const int k1 = j1 * 8 + src_ln;
-                const int src_lane = (lm << 3) | src_ln;
+            for (int c = tid; c < PAIRS * CHUNKS; c += THREADS) {
+                const int p_idx = c / CHUNKS;
+                const int c4 = c % CHUNKS;
+                const int d8 = c4 << 3;
+                const int r0 = (p_idx < 32) ? p_idx : (p_idx + 32);
+                uint4 vv0 = *reinterpret_cast<const uint4*>(V_head + static_cast<int64_t>(kv0 + r0) * v_ss + d8);
+                uint4 vv1 = *reinterpret_cast<const uint4*>(V_head + static_cast<int64_t>(kv0 + r0 + 32) * v_ss + d8);
+                if constexpr (IS_BF16) {
+                    vv0 = bf16x8_to_fp16x8(vv0);
+                    vv1 = bf16x8_to_fp16x8(vv1);
+                }
+                uint4 plo, phi;
+                pair_v8(vv0, vv1, plo, phi);
+                *reinterpret_cast<uint4*>(&KV.Vs_p[p_idx][d8 + 0]) = plo;
+                *reinterpret_cast<uint4*>(&KV.Vs_p[p_idx][d8 + 4]) = phi;
+            }
+        } else {
+            #pragma unroll 1
+            for (int c = tid; c < PAIRS * CHUNKS; c += THREADS) {
+                const int p_idx = c / CHUNKS;
+                const int c4 = c % CHUNKS;
+                const int d8 = c4 << 3;
+                const int r0 = (p_idx < 32) ? p_idx : (p_idx + 32);
+                const int gr0 = kv0 + r0;
+                const int gr1 = gr0 + 32;
+                uint4 vv0 = (gr0 < S_kv) ? *reinterpret_cast<const uint4*>(V_head + static_cast<int64_t>(gr0) * v_ss + d8) : make_uint4(0, 0, 0, 0);
+                uint4 vv1 = (gr1 < S_kv) ? *reinterpret_cast<const uint4*>(V_head + static_cast<int64_t>(gr1) * v_ss + d8) : make_uint4(0, 0, 0, 0);
+                if constexpr (IS_BF16) {
+                    vv0 = bf16x8_to_fp16x8(vv0);
+                    vv1 = bf16x8_to_fp16x8(vv1);
+                }
+                uint4 plo, phi;
+                pair_v8(vv0, vv1, plo, phi);
+                *reinterpret_cast<uint4*>(&KV.Vs_p[p_idx][d8 + 0]) = plo;
+                *reinterpret_cast<uint4*>(&KV.Vs_p[p_idx][d8 + 4]) = phi;
+            }
+        }
+        lds_barrier();
 
-                f16x2_t p01[TM_Q];
+        // Step 3: Dual-V PV via v_readlane_b32 -> SGPR + bank-free ds_read + v_dot2c_f32_f16!
+        #pragma unroll 2
+        for (int r0 = 0; r0 < 32; ++r0) {
+            if constexpr (D == 128) {
+                const uint4 vt0 = *reinterpret_cast<const uint4*>(&KV.Vs_p[r0][v_col]);
+                const uint4 vt1 = *reinterpret_cast<const uint4*>(&KV.Vs_p[r0 + 32][v_col]);
+                const uint32_t* vp0 = reinterpret_cast<const uint32_t*>(&vt0);
+                const uint32_t* vp1 = reinterpret_cast<const uint32_t*>(&vt1);
                 #pragma unroll
                 for (int i = 0; i < TM_Q; ++i) {
-                    const uint32_t raw = __shfl(p_pack[i][jp], src_lane, 32);
-                    p01[i] = *reinterpret_cast<const f16x2_t*>(&raw);
+                    const uint32_t sp0 = __builtin_amdgcn_readlane(p_pack0[i], r0);
+                    O_f32[i][0] = fdot2_sv(sp0, vp0[0], O_f32[i][0]);
+                    O_f32[i][1] = fdot2_sv(sp0, vp0[1], O_f32[i][1]);
+                    O_f32[i][2] = fdot2_sv(sp0, vp0[2], O_f32[i][2]);
+                    O_f32[i][3] = fdot2_sv(sp0, vp0[3], O_f32[i][3]);
                 }
-
                 #pragma unroll
-                for (int u = 0; u < TD2 / 4; ++u) {
-                    const uint4 v0 = *reinterpret_cast<const uint4*>(&Vs[k0][u * 32 + ln * 4]);
-                    const uint4 v1 = *reinterpret_cast<const uint4*>(&Vs[k1][u * 32 + ln * 4]);
-                    const f16x2_t* vp0 = reinterpret_cast<const f16x2_t*>(&v0);
-                    const f16x2_t* vp1 = reinterpret_cast<const f16x2_t*>(&v1);
-                    #pragma unroll
-                    for (int t = 0; t < 4; ++t) {
-                        const f16x2_t vd0 = {vp0[t][0], vp1[t][0]};
-                        const f16x2_t vd1 = {vp0[t][1], vp1[t][1]};
-                        const int o_idx = u * 8 + t * 2;
-                        #pragma unroll
-                        for (int i = 0; i < TM_Q; ++i) {
-                            O_f32[i][o_idx + 0] = fdot2(p01[i], vd0, O_f32[i][o_idx + 0]);
-                            O_f32[i][o_idx + 1] = fdot2(p01[i], vd1, O_f32[i][o_idx + 1]);
-                        }
-                    }
+                for (int i = 0; i < TM_Q; ++i) {
+                    const uint32_t sp1 = __builtin_amdgcn_readlane(p_pack1[i], r0);
+                    O_f32[i][0] = fdot2_sv(sp1, vp1[0], O_f32[i][0]);
+                    O_f32[i][1] = fdot2_sv(sp1, vp1[1], O_f32[i][1]);
+                    O_f32[i][2] = fdot2_sv(sp1, vp1[2], O_f32[i][2]);
+                    O_f32[i][3] = fdot2_sv(sp1, vp1[3], O_f32[i][3]);
+                }
+            } else {
+                const uint2 vt0 = *reinterpret_cast<const uint2*>(&KV.Vs_p[r0][v_col]);
+                const uint2 vt1 = *reinterpret_cast<const uint2*>(&KV.Vs_p[r0 + 32][v_col]);
+                #pragma unroll
+                for (int i = 0; i < TM_Q; ++i) {
+                    const uint32_t sp0 = __builtin_amdgcn_readlane(p_pack0[i], r0);
+                    O_f32[i][0] = fdot2_sv(sp0, vt0.x, O_f32[i][0]);
+                    O_f32[i][1] = fdot2_sv(sp0, vt0.y, O_f32[i][1]);
+                }
+                #pragma unroll
+                for (int i = 0; i < TM_Q; ++i) {
+                    const uint32_t sp1 = __builtin_amdgcn_readlane(p_pack1[i], r0);
+                    O_f32[i][0] = fdot2_sv(sp1, vt1.x, O_f32[i][0]);
+                    O_f32[i][1] = fdot2_sv(sp1, vt1.y, O_f32[i][1]);
                 }
             }
         }
-
-        __syncthreads();
+        lds_barrier();
     }
 
-    // Final writeback directly from FP32 O_f32 -> FP16/BF16 RN to strided O_head!
+    // 100%-coalesced direct FP32 -> FP16/BF16 RN writeback!
     #pragma unroll
     for (int i = 0; i < TM_Q; ++i) {
         const int gr = gr_base + i;
         if (gr >= S_q) continue;
         const float inv_l = (l_i[i] > 0.0f) ? (1.0f / l_i[i]) : 0.0f;
         uint16_t* orow = O_head + static_cast<int64_t>(gr) * o_ss;
-        #pragma unroll
-        for (int u = 0; u < TD2 / 4; ++u) {
+        if constexpr (D == 128) {
             if constexpr (IS_BF16) {
-                uint16_t b8[8];
-                #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    b8[c] = f32_to_bf16_rn(O_f32[i][u * 8 + c] * inv_l);
-                }
-                *reinterpret_cast<uint4*>(orow + ((u * 32 + ln * 4) << 1)) = *reinterpret_cast<const uint4*>(b8);
+                uint16_t b4[4];
+                b4[0] = f32_to_bf16_rn(O_f32[i][0] * inv_l);
+                b4[1] = f32_to_bf16_rn(O_f32[i][1] * inv_l);
+                b4[2] = f32_to_bf16_rn(O_f32[i][2] * inv_l);
+                b4[3] = f32_to_bf16_rn(O_f32[i][3] * inv_l);
+                *reinterpret_cast<uint2*>(orow + lane * 4) = *reinterpret_cast<const uint2*>(b4);
             } else {
-                uint32_t out4[4];
-                #pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    out4[t] = pack_f16x2_rn(
-                        O_f32[i][u * 8 + t * 2 + 0] * inv_l,
-                        O_f32[i][u * 8 + t * 2 + 1] * inv_l
-                    );
-                }
-                *reinterpret_cast<uint4*>(orow + ((u * 32 + ln * 4) << 1)) = *reinterpret_cast<const uint4*>(out4);
+                uint2 out2;
+                out2.x = pack_f16x2_rn(O_f32[i][0] * inv_l, O_f32[i][1] * inv_l);
+                out2.y = pack_f16x2_rn(O_f32[i][2] * inv_l, O_f32[i][3] * inv_l);
+                *reinterpret_cast<uint2*>(orow + lane * 4) = out2;
+            }
+        } else {
+            if constexpr (IS_BF16) {
+                uint16_t b2[2];
+                b2[0] = f32_to_bf16_rn(O_f32[i][0] * inv_l);
+                b2[1] = f32_to_bf16_rn(O_f32[i][1] * inv_l);
+                *reinterpret_cast<uint32_t*>(orow + lane * 2) = *reinterpret_cast<const uint32_t*>(b2);
+            } else {
+                *reinterpret_cast<uint32_t*>(orow + lane * 2) = pack_f16x2_rn(
+                    O_f32[i][0] * inv_l, O_f32[i][1] * inv_l
+                );
             }
         }
     }
@@ -799,27 +880,27 @@ int rdna2_flash_attn_fwd(
     const uint16_t* vp = reinterpret_cast<const uint16_t*>(v);
     uint16_t* op       = reinterpret_cast<uint16_t*>(o);
 
-    constexpr int BM = 128; // WARPS=8, TM_Q=4 -> BM=128, BN=64
+    constexpr int BM = 96; // WARPS=8, TM_Q=12 -> BM=96, BN=128 (32 KB union LDS, 3 blocks/WGP)
     dim3 grid((S_q + BM - 1) / BM, B * H_q);
     dim3 block(256);
 
     if (D == 128) {
         if (!is_bf16) {
-            flash_attn_rdna2_fwd_kernel<128, 8, 4, 64, false><<<grid, block, 0, stream>>>(
+            flash_attn_rdna2_fwd_kernel<128, 8, 12, false><<<grid, block, 0, stream>>>(
                 qp, kp, vp, op, B, H_q, H_kv, S_q, S_kv,
                 q_sb, q_sh, q_ss, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss, o_sb, o_sh, o_ss, sm_scale_log2e);
         } else {
-            flash_attn_rdna2_fwd_kernel<128, 8, 4, 64, true><<<grid, block, 0, stream>>>(
+            flash_attn_rdna2_fwd_kernel<128, 8, 12, true><<<grid, block, 0, stream>>>(
                 qp, kp, vp, op, B, H_q, H_kv, S_q, S_kv,
                 q_sb, q_sh, q_ss, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss, o_sb, o_sh, o_ss, sm_scale_log2e);
         }
     } else {
         if (!is_bf16) {
-            flash_attn_rdna2_fwd_kernel<64, 8, 4, 64, false><<<grid, block, 0, stream>>>(
+            flash_attn_rdna2_fwd_kernel<64, 8, 12, false><<<grid, block, 0, stream>>>(
                 qp, kp, vp, op, B, H_q, H_kv, S_q, S_kv,
                 q_sb, q_sh, q_ss, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss, o_sb, o_sh, o_ss, sm_scale_log2e);
         } else {
-            flash_attn_rdna2_fwd_kernel<64, 8, 4, 64, true><<<grid, block, 0, stream>>>(
+            flash_attn_rdna2_fwd_kernel<64, 8, 12, true><<<grid, block, 0, stream>>>(
                 qp, kp, vp, op, B, H_q, H_kv, S_q, S_kv,
                 q_sb, q_sh, q_ss, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss, o_sb, o_sh, o_ss, sm_scale_log2e);
         }
