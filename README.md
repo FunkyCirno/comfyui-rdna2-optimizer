@@ -16,7 +16,7 @@ Low-level HIP/ROCm optimization stack for quantized DiT models (`INT8`, `W6A8`, 
 ## What's Included
 
 - **`wheels/` & `patches/comfy_kitchen_rdna2_v0.2.44.patch`** — `comfy-kitchen 0.2.44` with Navi 23 tuned SIMT GEMM (`128×128×64`) and `reuse_quantized_input()`.
-- **`kernels/rdna2_flash_attn.hip`** — Pure HIP Wave32 FlashAttention-2 V2 (FP16/BF16, `D=64/128`, native GQA) + fused Krea2 & Anima kernels (`ctypes`, no PyTorch ABI dependency).
+- **`kernels/rdna2_flash_attn.hip`** — Pure HIP Wave32 FlashAttention-2 V3 (full FP32 `O` accumulation, FP16/BF16, `D=64/128`, native GQA) + fused Krea2 & Anima kernels (`ctypes`, no PyTorch ABI dependency).
 - **`patches/comfyui_rdna2_optimizations.patch`** — Hooks for FlashAttention-2, fused DiT kernels, in-place `addmm_` Bypass LoRA (with multi-LoRA stacking fix), and Linux 16 GB pinned-memory fix (`50%` ceiling + VRAM-first eviction).
 - **`tools/quantize_text_encoder.py`** — Streaming `.gguf`/`.safetensors` → native `comfy_quant` (`w6a8`/`w4a8`/`int8`) converter (`< 3 GB` RAM).
 - **`custom_nodes/rdna2_krea2_cache.py`** — Optional `RDNA2 Krea2 First-Block Cache` node (off by default, `0 MB` extra VRAM).
