@@ -1,0 +1,20 @@
+# Nunca versionar pesos de modelos ou artefatos binários compilados localmente
+*.safetensors
+*.gguf
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.so
+*.o
+*.tar.gz
+
+# Python / caches
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+converted_te/
+backups/

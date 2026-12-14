@@ -1,0 +1,1090 @@
+diff --git a/comfy/ldm/cosmos/blocks.py b/comfy/ldm/cosmos/blocks.py
+index 4faae254..87e00a8c 100644
+--- a/comfy/ldm/cosmos/blocks.py
++++ b/comfy/ldm/cosmos/blocks.py
+@@ -13,6 +13,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import contextlib
+ import math
+ from typing import Optional
+ import logging
+@@ -27,6 +28,11 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention
+ import comfy.model_management
+ import comfy.quant_ops
+ 
++try:
++    from comfy_kitchen.backends.hip import reuse_quantized_input as _reuse_quant_ctx
++except Exception:
++    _reuse_quant_ctx = contextlib.nullcontext
++
+ 
+ def get_normalization(name: str, channels: int, weight_args={}, operations=None):
+     if name == "I":
+@@ -145,10 +151,16 @@ class Attention(nn.Module):
+         The default value of `self.qkv_norm_mode` is "per_head", which means we normalize per head.
+         """
+         if self.qkv_norm_mode == "per_head":
+-            q = self.to_q[0](x)
+-            context = x if context is None else context
+-            k = self.to_k[0](context)
+-            v = self.to_v[0](context)
++            if context is None:
++                with _reuse_quant_ctx():
++                    q = self.to_q[0](x)
++                    k = self.to_k[0](x)
++                    v = self.to_v[0](x)
++            else:
++                q = self.to_q[0](x)
++                with _reuse_quant_ctx():
++                    k = self.to_k[0](context)
++                    v = self.to_v[0](context)
+             q, k, v = map(
+                 lambda t: rearrange(t, "s b (n c) -> b n s c", n=self.heads, c=self.dim_head),
+                 (q, k, v),
+diff --git a/comfy/ldm/cosmos/predict2.py b/comfy/ldm/cosmos/predict2.py
+index 8a5c29b7..a702886a 100644
+--- a/comfy/ldm/cosmos/predict2.py
++++ b/comfy/ldm/cosmos/predict2.py
+@@ -11,11 +11,17 @@ import math
+ from .position_embedding import VideoRopePosition3DEmb, LearnablePosEmbAxis
+ from torchvision import transforms
+ 
++import contextlib
+ import comfy.patcher_extension
+ from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
++from comfy.ldm.modules.rdna2_flash_attn import try_rdna2_layernorm_adaln, try_rdna2_gated_residual_add
+ import comfy.ldm.common_dit
+ import comfy.ops
+ import comfy.quant_ops
++try:
++    from comfy_kitchen.backends.hip import reuse_quantized_input as _reuse_quant_ctx
++except Exception:
++    _reuse_quant_ctx = contextlib.nullcontext
+ 
+ 
+ # ---------------------- Feed Forward Network -----------------------
+@@ -174,9 +180,20 @@ class Attention(nn.Module):
+                 v_input = out.get("v", v_input)
+                 rope_emb = out.get("pe", rope_emb)
+ 
+-        q = self.q_proj(q_input)
+-        k = self.k_proj(k_input)
+-        v = self.v_proj(v_input)
++        if q_input is k_input and k_input is v_input:
++            with _reuse_quant_ctx():
++                q = self.q_proj(q_input)
++                k = self.k_proj(k_input)
++                v = self.v_proj(v_input)
++        elif k_input is v_input:
++            q = self.q_proj(q_input)
++            with _reuse_quant_ctx():
++                k = self.k_proj(k_input)
++                v = self.v_proj(v_input)
++        else:
++            q = self.q_proj(q_input)
++            k = self.k_proj(k_input)
++            v = self.v_proj(v_input)
+         q, k, v = map(
+             lambda t: rearrange(t, "b ... (h d) -> b ... h d", h=self.n_heads, d=self.head_dim),
+             (q, k, v),
+@@ -524,8 +541,21 @@ class Block(nn.Module):
+         B, T, H, W, D = x_B_T_H_W_D.shape
+ 
+         def _fn(_x_B_T_H_W_D, _norm_layer, _scale_B_T_1_1_D, _shift_B_T_1_1_D):
++            fused = try_rdna2_layernorm_adaln(
++                _x_B_T_H_W_D, _scale_B_T_1_1_D, _shift_B_T_1_1_D, eps=getattr(_norm_layer, "eps", 1e-6)
++            )
++            if fused is not None:
++                return fused
+             return _norm_layer(_x_B_T_H_W_D) * (1 + _scale_B_T_1_1_D) + _shift_B_T_1_1_D
+ 
++        def _gated_add(_x, _gate, _res):
++            g = _gate.to(residual_dtype)
++            r = _res.to(residual_dtype)
++            fused = try_rdna2_gated_residual_add(_x, g, r, inplace_delta=(r is _res))
++            if fused is not None:
++                return fused
++            return torch.addcmul(_x, g, r)
++
+         normalized_x_B_T_H_W_D = _fn(
+             x_B_T_H_W_D,
+             self.layer_norm_self_attn,
+@@ -545,7 +575,7 @@ class Block(nn.Module):
+             h=H,
+             w=W,
+         )
+-        x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D.to(residual_dtype), result_B_T_H_W_D.to(residual_dtype))
++        x_B_T_H_W_D = _gated_add(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result_B_T_H_W_D)
+ 
+         def _x_fn(
+             _x_B_T_H_W_D: torch.Tensor,
+@@ -578,7 +608,7 @@ class Block(nn.Module):
+             shift_cross_attn_B_T_1_1_D,
+             transformer_options=transformer_options,
+         )
+-        x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D.to(residual_dtype), result_B_T_H_W_D.to(residual_dtype))
++        x_B_T_H_W_D = _gated_add(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result_B_T_H_W_D)
+ 
+         normalized_x_B_T_H_W_D = _fn(
+             x_B_T_H_W_D,
+@@ -593,7 +623,7 @@ class Block(nn.Module):
+                 args = patch(args)
+             normalized_x_B_T_H_W_D = args["x"]
+         result_B_T_H_W_D = self.mlp(normalized_x_B_T_H_W_D)
+-        x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_mlp_B_T_1_1_D.to(residual_dtype), result_B_T_H_W_D.to(residual_dtype))
++        x_B_T_H_W_D = _gated_add(x_B_T_H_W_D, gate_mlp_B_T_1_1_D, result_B_T_H_W_D)
+         return x_B_T_H_W_D
+ 
+ 
+diff --git a/comfy/ldm/krea2/model.py b/comfy/ldm/krea2/model.py
+index a904e05e..74dc8196 100644
+--- a/comfy/ldm/krea2/model.py
++++ b/comfy/ldm/krea2/model.py
+@@ -5,6 +5,7 @@ concatenated into one sequence and run through ``layers`` shared transformer blo
+ AdaLN-single modulation, GQA + per-head QK-norm + sigmoid-gated attention, SwiGLU MLP, and 3-axis RoPE.
+ """
+ 
++import contextlib
+ from typing import Optional
+ 
+ import torch
+@@ -19,6 +20,19 @@ import comfy.utils
+ from comfy.ldm.flux.layers import EmbedND, timestep_embedding
+ from comfy.ldm.flux.math import apply_rope
+ from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
++from comfy.ldm.modules.rdna2_flash_attn import (
++    try_rdna2_gated_residual_add_fp16,
++    try_rdna2_mul_sigmoid_fp16,
++    try_rdna2_qknorm_rope_d128_fp16,
++    try_rdna2_rmsnorm_adaln_fp16,
++    try_rdna2_rmsnorm_plus1,
++    try_rdna2_swiglu_fp16,
++)
++
++try:
++    from comfy_kitchen.backends.hip import reuse_quantized_input as _reuse_quant_ctx
++except Exception:
++    _reuse_quant_ctx = contextlib.nullcontext
+ 
+ 
+ class RMSNorm(nn.Module):
+@@ -30,6 +44,9 @@ class RMSNorm(nn.Module):
+         self.scale = nn.Parameter(torch.empty(features, device=device, dtype=dtype))
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
++        out = try_rdna2_rmsnorm_plus1(x, self.scale, self.eps)
++        if out is not None:
++            return out
+         dtype = x.dtype
+         weight = comfy.model_management.cast_to(self.scale, dtype=torch.float32, device=x.device) + 1.0
+         return F.rms_norm(x.float(), (x.shape[-1],), weight=weight, eps=self.eps).to(dtype)
+@@ -56,7 +73,14 @@ class SwiGLU(nn.Module):
+         self.down = operations.Linear(mlpdim, features, bias=bias, device=device, dtype=dtype)
+ 
+     def forward(self, x):
+-        return self.down(F.silu(self.gate(x)).mul_(self.up(x)))
++        with _reuse_quant_ctx():
++            g = self.gate(x)
++            u = self.up(x)
++        act = try_rdna2_swiglu_fp16(g, u, inplace_gate=not torch.is_grad_enabled())
++        if act is None:
++            act = F.silu(g).mul_(u)
++        del u
++        return self.down(act)
+ 
+ 
+ class Attention(nn.Module):
+@@ -77,24 +101,55 @@ class Attention(nn.Module):
+     def forward(self, x, freqs=None, mask=None, transformer_options={}):
+         transformer_patches = transformer_options.get("patches", {})
+         extra_options = transformer_options.copy()
+-        q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+-        q = rearrange(q, "B L (H D) -> B H L D", H=self.heads)
+-        k = rearrange(k, "B L (H D) -> B H L D", H=self.kvheads)
+-        v = rearrange(v, "B L (H D) -> B H L D", H=self.kvheads)
+-        q, k = self.qknorm(q, k)
+-
+-        if "block_index" in transformer_options and "attn1_patch" in transformer_patches:
+-            for p in transformer_patches["attn1_patch"]:
+-                out = p(q, k, v, pe=freqs, attn_mask=mask, extra_options=extra_options)
+-                q, k, v = out.get("q", q), out.get("k", k), out.get("v", v)
+-                freqs, mask = out.get("pe", freqs), out.get("attn_mask", mask)
+-
+-        if freqs is not None:
+-            q, k = apply_rope(q, k, freqs)
++        with _reuse_quant_ctx():
++            q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
++
++        has_attn1_patch = "block_index" in transformer_options and "attn1_patch" in transformer_patches
++        fused_qk_done = False
++        if freqs is not None and not has_attn1_patch and self.headdim == 128:
++            b, l, _ = q.shape
++            inplace_ok = not torch.is_grad_enabled()
++            q_fused = try_rdna2_qknorm_rope_d128_fp16(
++                q.view(b, l, self.heads, 128), self.qknorm.qnorm.scale, freqs,
++                self.qknorm.qnorm.eps, out_bhld=True,
++            )
++            if q_fused is not None:
++                k_fused = try_rdna2_qknorm_rope_d128_fp16(
++                    k.view(b, l, self.kvheads, 128), self.qknorm.knorm.scale, freqs,
++                    self.qknorm.knorm.eps, inplace=inplace_ok,
++                )
++                if k_fused is not None:
++                    q, k = q_fused, k_fused
++                    del q_fused, k_fused
++                    v = v.view(b, l, self.kvheads, 128).transpose(1, 2)
++                    fused_qk_done = True
++
++        if not fused_qk_done:
++            q = rearrange(q, "B L (H D) -> B H L D", H=self.heads)
++            k = rearrange(k, "B L (H D) -> B H L D", H=self.kvheads)
++            v = rearrange(v, "B L (H D) -> B H L D", H=self.kvheads)
++            q, k = self.qknorm(q, k)
++
++            if has_attn1_patch:
++                for p in transformer_patches["attn1_patch"]:
++                    out = p(q, k, v, pe=freqs, attn_mask=mask, extra_options=extra_options)
++                    q, k, v = out.get("q", q), out.get("k", k), out.get("v", v)
++                    freqs, mask = out.get("pe", freqs), out.get("attn_mask", mask)
++
++            if freqs is not None:
++                q, k = apply_rope(q, k, freqs)
+         if self.kvheads != self.heads:
+-            rep = self.heads // self.kvheads
+-            k = k.repeat_interleave(rep, dim=1)
+-            v = v.repeat_interleave(rep, dim=1)
++            native_gqa = (
++                mask is None
++                and self.comfy_attention.function is None
++                and getattr(optimized_attention_masked, "_supports_native_gqa", False)
++                and q.dtype in (torch.float16, torch.bfloat16)
++                and q.shape[-1] in (64, 128)
++            )
++            if not native_gqa:
++                rep = self.heads // self.kvheads
++                k = k.repeat_interleave(rep, dim=1)
++                v = v.repeat_interleave(rep, dim=1)
+         q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
+         out = optimized_attention_masked(q, k, v, self.heads, mask=mask, skip_reshape=True,
+                                          preferred_attention=self.comfy_attention, transformer_options=transformer_options)
+@@ -103,7 +158,11 @@ class Attention(nn.Module):
+             for p in transformer_patches["attn1_output_patch"]:
+                 out = p(out, extra_options)
+ 
+-        return self.wo(out * F.sigmoid(gate))
++        gated = try_rdna2_mul_sigmoid_fp16(out, gate, inplace_a=not torch.is_grad_enabled())
++        if gated is None:
++            gated = out * F.sigmoid(gate)
++        del gate
++        return self.wo(gated)
+ 
+ 
+ class SimpleModulation(nn.Module):
+@@ -213,8 +272,23 @@ class SingleStreamBlock(nn.Module):
+             del mlp
+             return x
+ 
+-        x = x + pregate * self.attn((1 + prescale) * self.prenorm(x) + preshift, freqs, mask, transformer_options=transformer_options)
+-        x = x + postgate * self.mlp((1 + postscale) * self.postnorm(x) + postshift)
++        pre = try_rdna2_rmsnorm_adaln_fp16(x, self.prenorm.scale, prescale, preshift, self.prenorm.eps)
++        if pre is None:
++            pre = (1 + prescale) * self.prenorm(x) + preshift
++        attn = self.attn(pre, freqs, mask, transformer_options=transformer_options)
++        del pre
++        x_next = try_rdna2_gated_residual_add_fp16(x, pregate, attn, inplace_delta=not torch.is_grad_enabled())
++        x = x_next if x_next is not None else (x + pregate * attn)
++        del attn
++
++        post = try_rdna2_rmsnorm_adaln_fp16(x, self.postnorm.scale, postscale, postshift, self.postnorm.eps)
++        if post is None:
++            post = (1 + postscale) * self.postnorm(x) + postshift
++        mlp = self.mlp(post)
++        del post
++        x_next = try_rdna2_gated_residual_add_fp16(x, postgate, mlp, inplace_delta=not torch.is_grad_enabled())
++        x = x_next if x_next is not None else (x + postgate * mlp)
++        del mlp
+         return x
+ 
+ 
+@@ -227,8 +301,10 @@ class LastLayer(nn.Module):
+ 
+     def forward(self, x, tvec):
+         scale, shift = self.modulation(tvec)
+-        x = (1 + scale) * self.norm(x) + shift
+-        return self.linear(x)
++        out = try_rdna2_rmsnorm_adaln_fp16(x, self.norm.scale, scale, shift, self.norm.eps)
++        if out is None:
++            out = (1 + scale) * self.norm(x) + shift
++        return self.linear(out)
+ 
+ 
+ class SingleStreamDiT(nn.Module):
+@@ -367,9 +443,15 @@ class SingleStreamDiT(nn.Module):
+         transformer_options["total_blocks"] = len(self.blocks)
+         transformer_options["block_type"] = "single"
+         transformer_options["img_slice"] = [txtlen, combined.shape[1]]
+-        for i, block in enumerate(self.blocks):
+-            transformer_options["block_index"] = i
+-            combined = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
++        fbcache_fn = transformer_options.get("rdna2_fbcache_fn")
++        if fbcache_fn is not None:
++            combined = fbcache_fn(
++                self.blocks, combined, tvec, freqs, timestep_zero_index, transformer_options, txtlen
++            )
++        else:
++            for i, block in enumerate(self.blocks):
++                transformer_options["block_index"] = i
++                combined = block(combined, tvec, freqs, None, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
+ 
+         final = self.last(combined, t)
+         del combined
+diff --git a/comfy/ldm/modules/attention.py b/comfy/ldm/modules/attention.py
+index b4e664d1..8239ca17 100644
+--- a/comfy/ldm/modules/attention.py
++++ b/comfy/ldm/modules/attention.py
+@@ -15,6 +15,7 @@ import comfy_kitchen
+ 
+ from .diffusionmodules.util import AlphaBlender, timestep_embedding
+ from .sub_quadratic_attention import efficient_dot_product_attention
++from .rdna2_flash_attn import RDNA2_FLASH_ATTN_AVAILABLE, try_rdna2_flash_attn
+ 
+ from comfy import model_management
+ from comfy.configurable import ConfigurableModule
+@@ -982,6 +983,29 @@ def attention_flash(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
+     return out
+ 
+ 
++@wrap_attn
++def attention_rdna2_flash(query, key, value, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
++    out = try_rdna2_flash_attn(
++        query, key, value, heads,
++        mask=mask,
++        skip_reshape=skip_reshape,
++        skip_output_reshape=skip_output_reshape,
++        scale=kwargs.get("scale", None),
++    )
++    if out is not None:
++        return out
++    return attention_sub_quad(
++        query, key, value, heads,
++        mask=mask,
++        attn_precision=attn_precision,
++        skip_reshape=skip_reshape,
++        skip_output_reshape=skip_output_reshape,
++        **kwargs,
++    )
++
++attention_rdna2_flash._supports_native_gqa = True
++
++
+ optimized_attention = attention_basic
+ 
+ if model_management.sage_attention_enabled():
+@@ -1001,8 +1025,12 @@ else:
+         logging.info("Using split optimization for attention")
+         optimized_attention = attention_split
+     else:
+-        logging.info("Using sub quadratic optimization for attention, if you have memory or speed issues try using: --use-split-cross-attention")
+-        optimized_attention = attention_sub_quad
++        if RDNA2_FLASH_ATTN_AVAILABLE and _sub_quad_needs_contiguous_operands(model_management.get_torch_device()):
++            logging.info("Using RDNA2 pure HIP Wave32 FlashAttention-2 (with sub_quad fallback)")
++            optimized_attention = attention_rdna2_flash
++        else:
++            logging.info("Using sub quadratic optimization for attention, if you have memory or speed issues try using: --use-split-cross-attention")
++            optimized_attention = attention_sub_quad
+ 
+ if model_management.comfy_kitchen_attention_enabled():
+     if COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE:
+@@ -1026,6 +1054,8 @@ if FLASH_ATTENTION_IS_AVAILABLE:
+     register_attention_function("flash", attention_flash)
+ if model_management.xformers_enabled():
+     register_attention_function("xformers", attention_xformers)
++if RDNA2_FLASH_ATTN_AVAILABLE:
++    register_attention_function("rdna2_flash", attention_rdna2_flash)
+ register_attention_function("pytorch", attention_pytorch)
+ register_attention_function("sub_quad", attention_sub_quad)
+ register_attention_function("split", attention_split)
+diff --git a/comfy/model_management.py b/comfy/model_management.py
+index 0fedfca2..c04318c8 100644
+--- a/comfy/model_management.py
++++ b/comfy/model_management.py
+@@ -18,6 +18,7 @@
+ from __future__ import annotations
+ 
+ import psutil
++import time
+ import logging
+ from enum import Enum
+ from comfy.cli_args import args, PerformanceFeature
+@@ -705,7 +706,7 @@ def pin_eviction_tiers(loaded, evict_active):
+     return tiers
+ 
+ def registration_eviction_tiers(evict_active):
+-    subsets = PIN_SUBSETS + LOADED_PIN_SUBSETS
++    subsets = LOADED_PIN_SUBSETS + PIN_SUBSETS
+     tiers = [
+         (FAST_PIN_SUBSETS, False, False, False),
+         (subsets, False, False, True),
+@@ -722,9 +723,13 @@ def registration_eviction_tiers(evict_active):
+     return tiers
+ 
+ def free_pins(size, evict_active=False, loaded=False):
++    _t_fp0 = time.perf_counter()
+     freed = 0
+     for subsets, current_prompt, active in pin_eviction_tiers(loaded, evict_active):
+         freed += free_model_pins(size - freed, subsets, current_prompt, active)
++    if freed > 0:
++        comfy.utils.KSAMPLER_STEP_COUNTERS["pin_evict"] += 1
++        comfy.utils.KSAMPLER_STEP_COUNTERS["unreg_s"] += time.perf_counter() - _t_fp0
+     return freed
+ 
+ def should_free_pins_for_ram_pressure(shortfall):
+@@ -756,9 +761,12 @@ def free_registrations(shortfall, evict_active=True):
+     if shortfall <= 0:
+         return True
+ 
++    _t_unreg0 = time.perf_counter()
+     shortfall += REGISTERABLE_PIN_HYSTERESIS
+     for subsets, current_prompt, active, registrations in registration_eviction_tiers(evict_active):
+         shortfall -= free_model_pins(shortfall, subsets, current_prompt, active, registrations=registrations)
++    comfy.utils.KSAMPLER_STEP_COUNTERS["pin_evict"] += 1
++    comfy.utils.KSAMPLER_STEP_COUNTERS["unreg_s"] += time.perf_counter() - _t_unreg0
+     return shortfall <= REGISTERABLE_PIN_HYSTERESIS
+ 
+ def ensure_pin_registerable(size, evict_active=True):
+@@ -1640,7 +1648,7 @@ if not DISABLE_PINNED_MEMORY:
+             MAX_PINNED_MEMORY = ram * 0.40  # Windows limit is apparently 50%
+         else:
+             swap = 0 if comfy.system_memory.cgroup_memory_limit() is not None else get_disk_swap_total()
+-            MAX_PINNED_MEMORY = max(ram * 0.40, min(ram * 0.90, ram - 4 * 1024 ** 3, ram + swap - 16 * 1024 ** 3))
++            MAX_PINNED_MEMORY = max(ram * 0.50, min(ram * 0.90, ram - 4 * 1024 ** 3, ram + swap - 16 * 1024 ** 3))
+         logging.info("Enabled pinned memory {}".format(MAX_PINNED_MEMORY // (1024 * 1024)))
+ 
+ PINNING_ALLOWED_TYPES = set(["Tensor", "Parameter", "QuantizedTensor"])
+diff --git a/comfy/ops.py b/comfy/ops.py
+index 4dafe8e2..a7a91ae2 100644
+--- a/comfy/ops.py
++++ b/comfy/ops.py
+@@ -17,6 +17,7 @@
+ """
+ 
+ import torch
++import time
+ import logging
+ import contextlib
+ import dataclasses
+@@ -142,6 +143,7 @@ def vbar_above_watermark(s):
+ 
+ # FIXME: add n=1 cache hit fast path
+ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blocking, return_faulted=False):
++    _t_vbar0 = time.perf_counter()
+     offload_stream = None
+     cast_buffer = None
+     cast_buffer_offset = 0
+@@ -216,8 +218,10 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
+         }
+ 
+         if resident:
++            comfy.utils.KSAMPLER_STEP_COUNTERS["vbar_hit"] += 1
+             s._prefetch = prefetch
+             continue
++        comfy.utils.KSAMPLER_STEP_COUNTERS["vbar_miss"] += 1
+ 
+         materialize_meta_param(s, ["weight", "bias"])
+         xfer_dest = comfy_aimdo.torch.aimdo_to_tensor(s._v, device) if signature is not None else None
+@@ -247,6 +251,7 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
+                 break
+ 
+         dest_size = comfy.memory_management.vram_aligned_size(xfer_source)
++        comfy.utils.KSAMPLER_STEP_COUNTERS["miss_bytes"] += dest_size
+         ensure_offload_stream(s, dest_size if xfer_dest is None else 0, True)
+         if xfer_dest is None:
+             xfer_dest = get_cast_buffer(dest_size)
+@@ -268,11 +273,20 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
+ 
+         def handle_pin(m, pin, source, dest, subset="weights", size=None):
+             if pin is not None:
++                _mp = m.__dict__.get("_pins", {}).get(subset)
++                if _mp is None or not _mp.get("registered", False):
++                    comfy.utils.KSAMPLER_STEP_COUNTERS["unpin_bytes"] += size or 0
+                 cast_maybe_lowvram_patch([pin], dest, offload_stream)
+                 return
+             if signature is None or not fast_disk or args.high_ram:
+                 comfy.pinned_memory.pin_memory(m, subset=subset, size=size)
+                 pin = comfy.pinned_memory.get_pin(m, subset=subset)
++            if pin is None:
++                comfy.utils.KSAMPLER_STEP_COUNTERS["unpin_bytes"] += size or 0
++            else:
++                _mp = m.__dict__.get("_pins", {}).get(subset)
++                if _mp is None or not _mp.get("registered", False):
++                    comfy.utils.KSAMPLER_STEP_COUNTERS["unpin_bytes"] += size or 0
+             cast_maybe_lowvram_patch(source, pin, offload_stream, xfer_dest2=dest)
+ 
+         if not isinstance(s, WritableWeight) or s.read_before_write:
+@@ -306,6 +320,7 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
+ 
+     for group in dropped_groups:
+         group._v_weight = None
++    comfy.utils.KSAMPLER_STEP_COUNTERS["vbar_s"] += time.perf_counter() - _t_vbar0
+     if return_faulted:
+         return offload_stream, fully_faulted
+     return offload_stream
+diff --git a/comfy/pinned_memory.py b/comfy/pinned_memory.py
+index 2ec0f9dd..bac6f941 100644
+--- a/comfy/pinned_memory.py
++++ b/comfy/pinned_memory.py
+@@ -1,4 +1,5 @@
+ import bisect
++import time
+ 
+ import comfy.model_management
+ import comfy.memory_management
+@@ -37,7 +38,10 @@ def _steal_pin(module, stack, buckets, size, priority, subset):
+         return False
+ 
+     # The victim's pin may still be the source of a queued copy, and the caller overwrites it next.
++    _t_steal0 = time.perf_counter()
+     comfy.model_management.sync_all_offload_streams()
++    comfy.utils.KSAMPLER_STEP_COUNTERS["pin_steal"] += 1
++    comfy.utils.KSAMPLER_STEP_COUNTERS["pin_s"] += time.perf_counter() - _t_steal0
+     *_, victim = bucket.pop()
+     module_pin = module._pins[subset]
+     victim_pin = victim._pins[subset]
+diff --git a/comfy/samplers.py b/comfy/samplers.py
+index a7cc3419..a7f63b48 100755
+--- a/comfy/samplers.py
++++ b/comfy/samplers.py
+@@ -12,6 +12,7 @@ import torch
+ from functools import partial
+ import collections
+ import math
++import time
+ import logging
+ import comfy.sampler_helpers
+ import comfy.model_patcher
+@@ -1000,7 +1001,9 @@ class KSAMPLER(Sampler):
+                 detail("First sampler step: model=%s sampler=%s step=%s total_steps=%s cfg=%s seed=%s sigma=%s sigma_hat=%s latent_shape=%s denoised_shape=%s", model_wrap.model_patcher.model.__class__.__name__, getattr(self.sampler_function, "__name__", "unknown"), x["i"], total_steps, model_wrap.cfg, extra_args.get("seed"), x.get("sigma"), x.get("sigma_hat"), tuple(x["x"].shape), tuple(x["denoised"].shape))
+                 first_step = False
+             if callback is not None:
++                _t_cb = time.perf_counter()
+                 callback(x["i"], x["denoised"], x["x"], total_steps)
++                comfy.utils.KSAMPLER_STEP_COUNTERS["cb_s"] += time.perf_counter() - _t_cb
+ 
+         samples = self.sampler_function(model_k, noise, sigmas, extra_args=extra_args, callback=k_callback, disable=disable_pbar, **self.extra_options)
+         samples = model_wrap.inner_model.model_sampling.inverse_noise_scaling(sigmas[-1], samples)
+diff --git a/comfy/sd.py b/comfy/sd.py
+index 07f6b004..501c2a8e 100644
+--- a/comfy/sd.py
++++ b/comfy/sd.py
+@@ -208,7 +208,8 @@ def load_bypass_lora_for_models(model, clip, lora, strength_model, strength_clip
+         injections = manager.create_injections(new_modelpatcher.model)
+ 
+         if manager.get_hook_count() > 0:
+-            new_modelpatcher.set_injections("bypass_lora", injections)
++            inj_idx = sum(1 for _k in new_modelpatcher.injections if _k.startswith("bypass_lora"))
++            new_modelpatcher.set_injections(f"bypass_lora_{inj_idx}", injections)
+     else:
+         new_modelpatcher = None
+ 
+@@ -231,7 +232,8 @@ def load_bypass_lora_for_models(model, clip, lora, strength_model, strength_clip
+ 
+         clip_injections = clip_manager.create_injections(new_clip.cond_stage_model)
+         if clip_manager.get_hook_count() > 0:
+-            new_clip.patcher.set_injections("bypass_lora", clip_injections)
++            inj_idx = sum(1 for _k in new_clip.patcher.injections if _k.startswith("bypass_lora"))
++            new_clip.patcher.set_injections(f"bypass_lora_{inj_idx}", clip_injections)
+     else:
+         new_clip = None
+ 
+diff --git a/comfy/text_encoders/llama.py b/comfy/text_encoders/llama.py
+index b2464b0b..8290cf6d 100644
+--- a/comfy/text_encoders/llama.py
++++ b/comfy/text_encoders/llama.py
+@@ -3,10 +3,15 @@ import torch.nn as nn
+ from dataclasses import dataclass
+ from typing import Optional, Any, Tuple
+ import math
++from contextlib import nullcontext
+ from tqdm import tqdm
+ import comfy.utils
+ import comfy_kitchen
+ from comfy_kitchen.int8_decode import Int8DecodeCache
++try:
++    from comfy_kitchen.backends.hip import reuse_quantized_input as _ck_reuse_quant
++except Exception:
++    _ck_reuse_quant = nullcontext
+ 
+ from comfy.ldm.modules.attention import optimized_attention_for_device
+ import comfy.model_management
+@@ -712,9 +717,10 @@ class Attention(nn.Module):
+         else:
+             qkv = self.combined_qkv.forward(hidden_states)
+             if qkv is NotImplemented:
+-                xq = self.q_proj(hidden_states)
+-                xk = self.k_proj(hidden_states)
+-                xv = self.v_proj(hidden_states)
++                with _ck_reuse_quant():
++                    xq = self.q_proj(hidden_states)
++                    xk = self.k_proj(hidden_states)
++                    xv = self.v_proj(hidden_states)
+             else:
+                 xq, xk, xv = qkv.split((self.inner_size, self.kv_size, self.kv_size), dim=-1)
+ 
+@@ -819,7 +825,10 @@ class MLP(nn.Module):
+             return self.down_proj(self.activation(gate) * up)
+         if norm is not None:
+             x = norm(x)
+-        return self.down_proj(self.activation(self.gate_proj(x)) * self.up_proj(x))
++        with _ck_reuse_quant():
++            gate_val = self.gate_proj(x)
++            up_val = self.up_proj(x)
++        return self.down_proj(self.activation(gate_val) * up_val)
+ 
+ class TransformerBlock(nn.Module):
+     def __init__(self, config: Llama2Config, index, device=None, dtype=None, ops: Any = None):
+diff --git a/comfy/utils.py b/comfy/utils.py
+index 9d428226..877e43aa 100644
+--- a/comfy/utils.py
++++ b/comfy/utils.py
+@@ -1296,28 +1296,171 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
+ def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap = 8, upscale_amount = 4, out_channels = 3, output_device="cpu", pbar = None):
+     return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, pbar=pbar)
+ 
++KSAMPLER_STEP_COUNTERS = {
++    "cb_s": 0.0,
++    "vbar_hit": 0,
++    "vbar_miss": 0,
++    "miss_bytes": 0,
++    "unpin_bytes": 0,
++    "vbar_s": 0.0,
++    "pin_evict": 0,
++    "pin_steal": 0,
++    "pin_s": 0.0,
++    "unreg_s": 0.0,
++}
++
++
++def _reset_ksampler_step_counters():
++    c = KSAMPLER_STEP_COUNTERS
++    c["cb_s"] = 0.0
++    c["vbar_hit"] = 0
++    c["vbar_miss"] = 0
++    c["miss_bytes"] = 0
++    c["unpin_bytes"] = 0
++    c["vbar_s"] = 0.0
++    c["pin_evict"] = 0
++    c["pin_steal"] = 0
++    c["pin_s"] = 0.0
++    c["unreg_s"] = 0.0
++
++
++def _read_ksampler_debug_stats():
++    vram_gb = -1.0
++    gpu_pct = -1
++    sclk_mhz = -1
++    temp_c = -1
++    pwr_w = -1
++    ram_avail_gb = -1.0
++    disk_read_bytes = 0
++    zram_in_bytes = 0
++    try:
++        with open("/sys/class/drm/card1/device/mem_info_vram_used", "r") as f:
++            vram_gb = int(f.read().strip()) / (1024 ** 3)
++    except Exception:
++        pass
++    try:
++        with open("/sys/class/drm/card1/device/gpu_busy_percent", "r") as f:
++            gpu_pct = int(f.read().strip())
++    except Exception:
++        pass
++    try:
++        with open("/sys/class/drm/card1/device/pp_dpm_sclk", "r") as f:
++            for line in f:
++                if "*" in line:
++                    sclk_mhz = int(line.split(":")[1].strip().split("Mhz")[0].strip())
++                    break
++    except Exception:
++        pass
++    try:
++        with open("/sys/class/drm/card1/device/hwmon/hwmon0/temp2_input", "r") as f:
++            temp_c = int(f.read().strip()) // 1000
++    except Exception:
++        pass
++    try:
++        with open("/sys/class/drm/card1/device/hwmon/hwmon0/power1_average", "r") as f:
++            pwr_w = int(f.read().strip()) // 1000000
++    except Exception:
++        pass
++    try:
++        with open("/proc/meminfo", "r") as f:
++            for line in f:
++                if line.startswith("MemAvailable:"):
++                    ram_avail_gb = int(line.split()[1]) / (1024 ** 2)
++                    break
++    except Exception:
++        pass
++    try:
++        with open("/proc/diskstats", "r") as f:
++            for line in f:
++                parts = line.split()
++                if len(parts) < 6:
++                    continue
++                major, minor, name = int(parts[0]), int(parts[1]), parts[2]
++                if name.startswith(("zram", "loop", "ram", "dm-")):
++                    continue
++                # Whole physical disks only (avoid double-counting partitions like sda1/sda2)
++                if (major in (8, 65, 66) and minor % 16 == 0) or (name.startswith("nvme") and "p" not in name):
++                    disk_read_bytes += int(parts[5]) * 512
++    except Exception:
++        pass
++    try:
++        with open("/proc/vmstat", "r") as f:
++            for line in f:
++                if line.startswith("pswpin "):
++                    zram_in_bytes = int(line.split()[1]) * 4096
++                    break
++    except Exception:
++        pass
++    return vram_gb, gpu_pct, sclk_mhz, temp_c, pwr_w, ram_avail_gb, disk_read_bytes, zram_in_bytes
++
++
+ def model_trange(*args, **kwargs):
+-    if not comfy.memory_management.aimdo_enabled:
+-        return trange(*args, **kwargs)
++    aimdo = comfy.memory_management.aimdo_enabled
++    kwargs.setdefault("miniters", 1)
++    kwargs.setdefault("mininterval", 0)
++    if aimdo:
++        pbar = trange(*args, **kwargs, smoothing=1.0)
++        pbar.set_postfix_str("  Model Initializing ...  ")
++    else:
++        pbar = trange(*args, **kwargs)
+ 
+-    pbar = trange(*args, **kwargs, smoothing=1.0)
+     pbar._i = 0
+-    pbar.set_postfix_str("  Model Initializing ...  ")
++    t_init = time.perf_counter()
++    pbar._step_t0 = t_init
++    pbar._last_t = t_init
++    _, _, _, _, _, _, pbar._last_disk_r, pbar._last_zram_in = _read_ksampler_debug_stats()
++    _reset_ksampler_step_counters()
+ 
+     _update = pbar.update
+ 
+     def warmup_update(n=1):
+-        pbar._i += 1
+-        if pbar._i == 1:
+-            pbar.i1_time = time.time()
+-            pbar.set_postfix_str(" Model Initialization complete!  ")
+-        elif pbar._i == 2:
+-            #bring forward the effective start time based the diff between first and second iteration
+-            #to attempt to remove load overhead from the final step rate estimate.
+-            pbar.start_t = pbar.i1_time - (time.time() - pbar.i1_time)
+-            pbar.set_postfix_str("")
++        now_pc = time.perf_counter()
++        dt = now_pc - pbar._last_t
++        total_t = now_pc - pbar._step_t0
++        pbar._last_t = now_pc
++        pbar._i += n
++
++        vram_gb, gpu_pct, sclk_mhz, temp_c, pwr_w, ram_avail_gb, disk_r, zram_in = _read_ksampler_debug_stats()
++        ssd_mb = max(0.0, (disk_r - pbar._last_disk_r) / (1024 ** 2))
++        zram_mb = max(0.0, (zram_in - pbar._last_zram_in) / (1024 ** 2))
++        pbar._last_disk_r = disk_r
++        pbar._last_zram_in = zram_in
++
++        c = KSAMPLER_STEP_COUNTERS
++        cb_ms = c["cb_s"] * 1000.0
++        vbar_ms = c["vbar_s"] * 1000.0
++        vbar_hit = c["vbar_hit"]
++        vbar_miss = c["vbar_miss"]
++        miss_gb = c["miss_bytes"] / (1024 ** 3)
++        unpin_gb = c["unpin_bytes"] / (1024 ** 3)
++        pin_evict = c["pin_evict"]
++        pin_steal = c["pin_steal"]
++        unreg_ms = c["unreg_s"] * 1000.0
++        pin_ms = c["pin_s"] * 1000.0
++        _reset_ksampler_step_counters()
++
++        pin_gb = getattr(comfy.model_management, "TOTAL_PINNED_MEMORY", 0) / (1024 ** 3)
++
++        if aimdo:
++            if pbar._i == 1:
++                pbar.i1_time = time.time()
++                pbar.set_postfix_str(" Model Initialization complete!  ")
++            elif pbar._i == 2:
++                #bring forward the effective start time based the diff between first and second iteration
++                #to attempt to remove load overhead from the final step rate estimate.
++                pbar.start_t = pbar.i1_time - (time.time() - pbar.i1_time)
++                pbar.set_postfix_str("")
+ 
+         _update(n)
++        if not kwargs.get("disable", False):
++            tot = pbar.total if pbar.total is not None else "?"
++            pbar.write(
++                f"[KSAMPLER] step {pbar._i}/{tot} | dt={dt:5.2f}s tot={total_t:6.2f}s | "
++                f"vram={vram_gb:.2f}G gpu={gpu_pct:2d}% {sclk_mhz}MHz {temp_c}C {pwr_w}W | "
++                f"ram={ram_avail_gb:.2f}G ssd=+{ssd_mb:.1f}M zram=+{zram_mb:.1f}M | "
++                f"cb={cb_ms:.0f}ms vbar={vbar_ms:.0f}ms hit={vbar_hit} miss={vbar_miss}({miss_gb:.2f}G,unpin={unpin_gb:.2f}G) "
++                f"pin={pin_gb:.2f}G evict={pin_evict}({unreg_ms:.0f}ms) steal={pin_steal}({pin_ms:.0f}ms)"
++            )
+ 
+     pbar.update = warmup_update
+     return pbar
+diff --git a/comfy/weight_adapter/bypass.py b/comfy/weight_adapter/bypass.py
+index f97bd2c8..cffe016e 100644
+--- a/comfy/weight_adapter/bypass.py
++++ b/comfy/weight_adapter/bypass.py
+@@ -104,6 +104,138 @@ def get_module_type_info(module: nn.Module) -> dict:
+     return info
+ 
+ 
++def _fast_linear_lora_params(adapter):
++    """Return (up, down, scale) if adapter is a plain inference 2D linear LoRA, else None."""
++    if not isinstance(adapter, WeightAdapterBase) or type(adapter).__name__ != "LoRAAdapter":
++        return None
++    if getattr(adapter, "is_conv", False):
++        return None
++    v = getattr(adapter, "weights", None)
++    if v is None or len(v) < 4:
++        return None
++    up, down, alpha, mid = v[0], v[1], v[2], v[3]
++    dora_scale = v[4] if len(v) > 4 else None
++    if mid is not None or dora_scale is not None:
++        return None
++    if not (isinstance(up, torch.Tensor) and isinstance(down, torch.Tensor)):
++        return None
++    if up.dim() != 2 or down.dim() != 2:
++        return None
++    rank = down.shape[0]
++    scale = (float(alpha) / rank) if alpha is not None else 1.0
++    scale *= float(getattr(adapter, "multiplier", 1.0))
++    return up, down, scale
++
++
++def _make_module_bypass_dispatcher(module: nn.Module):
++    def _dispatch_bypass(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
++        hooks = getattr(module, "_comfy_bypass_hooks", None)
++        orig_forward = module._comfy_bypass_orig_forward
++        if not hooks:
++            return orig_forward(x, *args, **kwargs)
++
++        # Fast path: 1+ plain linear LoRAs during inference -> fused in-place addmm_
++        if isinstance(x, torch.Tensor) and not x.requires_grad and x.is_floating_point():
++            cache = getattr(module, "_comfy_bypass_fused_cache", None)
++            cache_key = (x.dtype, x.device, tuple(getattr(h.adapter, "multiplier", 1.0) for h in hooks))
++            if cache is None or cache[0] != cache_key:
++                params = []
++                all_fast = True
++                for h in hooks:
++                    p = _fast_linear_lora_params(h.adapter)
++                    if p is None:
++                        all_fast = False
++                        break
++                    params.append(p)
++                if all_fast:
++                    active = [(u, d, s) for (u, d, s) in params if s != 0.0]
++                    if not active:
++                        cache = (cache_key, True, None, None, 0.0)
++                    elif len(active) == 1:
++                        u, d, s = active[0]
++                        down_t = d.to(device=x.device, dtype=x.dtype).t().contiguous()
++                        up_t = u.to(device=x.device, dtype=x.dtype).t().contiguous()
++                        cache = (cache_key, True, down_t, up_t, s)
++                    else:
++                        down_cat = torch.cat(
++                            [d.to(device=x.device, dtype=x.dtype) for (_, d, _) in active],
++                            dim=0,
++                        ).t().contiguous()
++                        up_cat = torch.cat(
++                            [u.to(device=x.device, dtype=x.dtype) * s for (u, _, s) in active],
++                            dim=1,
++                        ).t().contiguous()
++                        cache = (cache_key, True, down_cat, up_cat, 1.0)
++                else:
++                    cache = (cache_key, False, None, None, 0.0)
++                module._comfy_bypass_fused_cache = cache
++
++            if cache[1]:
++                base_out = orig_forward(x, *args, **kwargs)
++                down_t, up_t, scale = cache[2], cache[3], cache[4]
++                if (
++                    down_t is not None
++                    and isinstance(base_out, torch.Tensor)
++                    and not base_out.requires_grad
++                    and base_out.is_contiguous()
++                    and base_out.dtype == x.dtype
++                    and base_out.device == x.device
++                    and base_out.shape[-1] == up_t.shape[1]
++                    and x.shape[-1] == down_t.shape[0]
++                ):
++                    x_2d = x.reshape(-1, x.shape[-1])
++                    hidden = torch.mm(x_2d, down_t)
++                    base_out.view(-1, base_out.shape[-1]).addmm_(hidden, up_t, beta=1.0, alpha=scale)
++                    return base_out
++                if down_t is None:
++                    return base_out
++                # Safe non-contiguous fallback
++                x_2d = x.reshape(-1, x.shape[-1])
++                hidden = torch.mm(x_2d, down_t)
++                delta = torch.mm(hidden, up_t).view(base_out.shape)
++                return base_out + (delta * scale if scale != 1.0 else delta)
++
++        # Generic path: supports custom bypass_forward (GLoRA/DoRA/etc.), conv, training
++        cur_forward = orig_forward
++        for h in hooks:
++            adapter = h.adapter
++            adapter_bypass = getattr(adapter, "bypass_forward", None)
++            adapter_type = type(adapter)
++            is_default_bypass = (
++                adapter_bypass is None
++                or adapter_type.bypass_forward is WeightAdapterBase.bypass_forward
++                or adapter_type.bypass_forward is WeightAdapterTrainBase.bypass_forward
++            )
++            if not is_default_bypass:
++                prev_fn = cur_forward
++                cur_forward = lambda _x, *_a, _ab=adapter_bypass, _pf=prev_fn, **_kw: _ab(_pf, _x, *_a, **_kw)
++            else:
++                prev_fn = cur_forward
++                is_default_g = (
++                    adapter_type.g is WeightAdapterBase.g
++                    or adapter_type.g is WeightAdapterTrainBase.g
++                )
++                def _step(_x, *_a, _pf=prev_fn, _ad=adapter, _dg=is_default_g, **_kw):
++                    base_out = _pf(_x, *_a, **_kw)
++                    h_out = _ad.h(_x, base_out)
++                    if (
++                        _dg
++                        and isinstance(base_out, torch.Tensor)
++                        and isinstance(h_out, torch.Tensor)
++                        and not base_out.requires_grad
++                        and not h_out.requires_grad
++                        and base_out.shape == h_out.shape
++                        and base_out.dtype == h_out.dtype
++                    ):
++                        base_out.add_(h_out)
++                        return base_out
++                    return _ad.g(base_out + h_out)
++                cur_forward = _step
++        return cur_forward(x, *args, **kwargs)
++
++    return _dispatch_bypass
++
++
+ class BypassForwardHook:
+     """
+     Hook that wraps a layer's forward to apply adapter in bypass mode.
+@@ -175,7 +307,7 @@ class BypassForwardHook:
+         return self.adapter.g(base_out + h_out)
+ 
+     def inject(self):
+-        """Replace module forward with bypass version."""
++        """Replace module forward with bypass version (supports stacking multiple hooks)."""
+         if self.original_forward is not None:
+             logging.debug(
+                 f"[BypassHook] Already injected for {type(self.module).__name__}"
+@@ -198,12 +330,20 @@ class BypassForwardHook:
+ 
+         self._move_adapter_weights_to_device(device, dtype)
+ 
+-        self.original_forward = self.module.forward
+-        self.original_force_forward = getattr(self.module, "comfy_force_forward", False)
+-        self.module.comfy_force_forward = True
+-        self.module.forward = self._bypass_forward
++        hooks = getattr(self.module, "_comfy_bypass_hooks", None)
++        if hooks is None:
++            hooks = []
++            self.module._comfy_bypass_hooks = hooks
++            self.module._comfy_bypass_orig_forward = self.module.forward
++            self.module._comfy_bypass_orig_force = getattr(self.module, "comfy_force_forward", False)
++            self.module.comfy_force_forward = True
++            self.module.forward = _make_module_bypass_dispatcher(self.module)
++
++        hooks.append(self)
++        self.module._comfy_bypass_fused_cache = None
++        self.original_forward = self.module._comfy_bypass_orig_forward
+         logging.debug(
+-            f"[BypassHook] Injected bypass forward for {type(self.module).__name__} (adapter={type(self.adapter).__name__})"
++            f"[BypassHook] Injected bypass forward for {type(self.module).__name__} (adapter={type(self.adapter).__name__}, total={len(hooks)})"
+         )
+ 
+     def _move_adapter_weights_to_device(self, device, dtype=None):
+@@ -251,13 +391,28 @@ class BypassForwardHook:
+         logging.debug(f"[BypassHook] Moved adapter weights to {device}")
+ 
+     def eject(self):
+-        """Restore original module forward."""
++        """Restore original module forward (safe regardless of FIFO/LIFO ejection order)."""
+         if self.original_forward is None:
+             logging.debug(f"[BypassHook] Not injected for {type(self.module).__name__}")
+             return  # Not injected
+ 
+-        self.module.forward = self.original_forward
+-        self.module.comfy_force_forward = self.original_force_forward
++        hooks = getattr(self.module, "_comfy_bypass_hooks", None)
++        if hooks is not None:
++            if self in hooks:
++                hooks.remove(self)
++            self.module._comfy_bypass_fused_cache = None
++            if len(hooks) == 0:
++                self.module.forward = self.module._comfy_bypass_orig_forward
++                self.module.comfy_force_forward = self.module._comfy_bypass_orig_force
++                delattr(self.module, "_comfy_bypass_hooks")
++                delattr(self.module, "_comfy_bypass_orig_forward")
++                delattr(self.module, "_comfy_bypass_orig_force")
++                if hasattr(self.module, "_comfy_bypass_fused_cache"):
++                    delattr(self.module, "_comfy_bypass_fused_cache")
++        else:
++            self.module.forward = self.original_forward
++            self.module.comfy_force_forward = getattr(self, "original_force_forward", False)
++
+         self.original_forward = None
+         logging.debug(
+             f"[BypassHook] Ejected bypass forward for {type(self.module).__name__}"
+@@ -283,7 +438,7 @@ class BypassInjectionManager:
+     """
+ 
+     def __init__(self):
+-        self.adapters: dict[str, tuple[BypassAdapter, float]] = {}
++        self.adapters: dict[str, list[tuple[BypassAdapter, float]]] = {}
+         self.hooks: list[BypassForwardHook] = []
+ 
+     def add_adapter(
+@@ -308,7 +463,7 @@ class BypassInjectionManager:
+                 f"[BypassManager] Stripped .weight suffix: {key} -> {module_key}"
+             )
+ 
+-        self.adapters[module_key] = (adapter, strength)
++        self.adapters.setdefault(module_key, []).append((adapter, strength))
+         logging.debug(
+             f"[BypassManager] Added adapter: {module_key} (type={type(adapter).__name__}, strength={strength})"
+         )
+@@ -355,7 +510,7 @@ class BypassInjectionManager:
+         )
+         logging.debug(f"[BypassManager] Model type: {type(model).__name__}")
+ 
+-        for key, (adapter, strength) in self.adapters.items():
++        for key, adapter_list in self.adapters.items():
+             logging.debug(f"[BypassManager] Looking for module: {key}")
+             module = self._get_module_by_key(model, key)
+ 
+@@ -369,11 +524,12 @@ class BypassInjectionManager:
+                 )
+                 continue
+ 
+-            logging.debug(
+-                f"[BypassManager] Creating hook for {key} (module type={type(module).__name__}, weight shape={module.weight.shape})"
+-            )
+-            hook = BypassForwardHook(module, adapter, multiplier=strength)
+-            self.hooks.append(hook)
++            for adapter, strength in adapter_list:
++                logging.debug(
++                    f"[BypassManager] Creating hook for {key} (module type={type(module).__name__}, weight shape={module.weight.shape})"
++                )
++                hook = BypassForwardHook(module, adapter, multiplier=strength)
++                self.hooks.append(hook)
+ 
+         logging.debug(f"[BypassManager] Created {len(self.hooks)} hooks")
+ 

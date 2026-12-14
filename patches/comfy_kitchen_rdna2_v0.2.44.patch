@@ -1,0 +1,497 @@
+diff --git a/comfy_kitchen/backends/hip/__init__.py b/comfy_kitchen/backends/hip/__init__.py
+index 37d0745..8b61809 100644
+--- a/comfy_kitchen/backends/hip/__init__.py
++++ b/comfy_kitchen/backends/hip/__init__.py
+@@ -13,6 +13,7 @@ RDNA2 (gfx103x) has no matrix cores. It runs the elementwise kernels (RoPE,
+ AdaLN and RMS-AdaLN, the quantizers, stochastic rounding, the AWQ GEMV) and
+ declines the GEMMs, which fall through to triton/eager.
+ """
++import contextlib
+ import functools
+ import importlib.util
+ import json
+@@ -20,6 +21,7 @@ import logging
+ import os
+ import pathlib
+ import sys
++import threading
+ import weakref
+ from collections.abc import Sequence
+ from typing import NamedTuple
+@@ -227,7 +229,6 @@ _WMMA_ONLY_OPS = frozenset({
+     "fp16_conv3d",
+     "fp16_conv3d_out",
+     "fp16_linear",
+-    "int8_linear",
+     "int8_linear_tiled_weight",
+     "int8_linear_modulated",
+     "int8_linear_rms_modulated",
+@@ -237,7 +238,6 @@ _WMMA_ONLY_OPS = frozenset({
+     "vsa2_attn",
+     "convrot_w4a4_linear",
+     "scaled_mm_svdquant_w4a4",
+-    "w4a8_int8_linear",
+ })
+ 
+ 
+@@ -684,11 +684,55 @@ def _convrot_supported(
+     return max_k > 0 and k <= max_k
+ 
+ 
++_QUANT_REUSE_TLS = threading.local()
++
++
++@contextlib.contextmanager
++def reuse_quantized_input():
++    """Scope-bounded cache for repeated INT8/ConvRot input quantization on the same tensor.
++
++    Useful when multiple linear projections share an identical activation tensor
++    (e.g. wq/wk/wv/gate or SwiGLU gate/up). All cached references are dropped on exit.
++    """
++    prev = getattr(_QUANT_REUSE_TLS, "cache", None)
++    cache = {}
++    _QUANT_REUSE_TLS.cache = cache
++    try:
++        yield
++    finally:
++        cache.clear()
++        _QUANT_REUSE_TLS.cache = prev
++
++
++def _tensor_version(t: torch.Tensor) -> int:
++    return -1 if t.is_inference() else t._version
++
++
+ def _rotate_quant_int8(
+     x2d: torch.Tensor, group_size: int, input_act: str | None = None,
+     act_weight: torch.Tensor | None = None, act_eps: float = 0.0,
+     *, tiled_output: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
++    cache = getattr(_QUANT_REUSE_TLS, "cache", None)
++    cache_key = None
++    if cache is not None:
++        cache_key = (
++            "convrot",
++            x2d.data_ptr(),
++            x2d.shape,
++            x2d.dtype,
++            x2d.device.index,
++            _tensor_version(x2d),
++            group_size,
++            input_act,
++            None if act_weight is None else (act_weight.data_ptr(), _tensor_version(act_weight)),
++            float(act_eps),
++            bool(tiled_output),
++        )
++        hit = cache.get(cache_key)
++        if hit is not None:
++            return hit[1], hit[2]
++
+     m, k_in = x2d.shape
+     # swiglu and situ halve the row: the input is twice the quantized width.
+     k = k_in // _input_act_width(input_act)
+@@ -709,6 +753,8 @@ def _rotate_quant_int8(
+                 None if act_weight is None else _dl(act_weight),
+                 float(act_eps), tiled_output,
+             )
++            if cache is not None and cache_key is not None:
++                cache[cache_key] = (x2d, q, scales)
+             return q, scales
+ 
+         workspace_per_row = x_arg.element_size() * k + 4 * (k // 256)
+@@ -763,6 +809,8 @@ def _rotate_quant_int8(
+                 tiled_output,
+             )
+             start = end
++    if cache is not None and cache_key is not None:
++        cache[cache_key] = (x2d, q, scales)
+     return q, scales
+ 
+ 
+@@ -1040,11 +1088,31 @@ def int8_linear(
+             x2d, convrot_groupsize, input_act, act_weight, input_act_eps,
+             tiled_output=tiled)
+     else:
+-        x2d = _apply_input_act(x2d, input_act)
+-        q_rows = (m + 127) // 128 * 128 if tiled else m
+-        q = torch.empty((q_rows, k), dtype=torch.int8, device=x.device)
+-        x_scale = torch.empty((m,), dtype=torch.float32, device=x.device)
+-        _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), tiled)
++        cache = getattr(_QUANT_REUSE_TLS, "cache", None) if input_act is None else None
++        cache_key = None
++        hit = None
++        if cache is not None:
++            cache_key = (
++                "rowwise",
++                x2d.data_ptr(),
++                x2d.shape,
++                x2d.dtype,
++                x2d.device.index,
++                _tensor_version(x2d),
++                bool(tiled),
++            )
++            hit = cache.get(cache_key)
++        if hit is not None:
++            q, x_scale = hit[1], hit[2]
++        else:
++            x2d = _apply_input_act(x2d, input_act)
++            q_rows = (m + 127) // 128 * 128 if tiled else m
++            q = torch.empty((q_rows, k), dtype=torch.int8, device=x.device)
++            x_scale = torch.empty((m,), dtype=torch.float32, device=x.device)
++            with torch.cuda.device(x.device):
++                _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), tiled)
++            if cache is not None and cache_key is not None:
++                cache[cache_key] = (x2d, q, x_scale)
+ 
+     x_scale = x_scale.reshape(-1).contiguous()
+     if bias is not None:
+@@ -1057,10 +1125,11 @@ def int8_linear(
+         None if bias is None else _dl(bias), m, n, k,
+         DTYPE_TO_CODE[out_dtype], _stream(x),
+     )
+-    if tiled:
+-        _C.int8_gemm_a_tiled128(*args, int(weight_tiled))
+-    else:
+-        _C.int8_gemm(*args)
++    with torch.cuda.device(x.device):
++        if tiled:
++            _C.int8_gemm_a_tiled128(*args, int(weight_tiled))
++        else:
++            _C.int8_gemm(*args)
+     # Unlike CUDA, the residual is not folded into the epilogue: the per-element
+     # residual reads there cost more than a separate addcmul at the output widths
+     # pre-norm blocks apply it to.
+@@ -1432,25 +1501,26 @@ def _w4a8_int8_linear_chunked(
+     # An empty weight has no chunk to size; the loop then has nothing to walk.
+     chunk_cols = max(1, _w4a8_chunk_cols(m, n, k, device))
+     workspace = torch.empty((chunk_cols, k), dtype=torch.int8, device=device)
+-    _C.w4a8_int8_gemm_chunked(
+-        _dl(xq),
+-        _dl(qdata_arg),
+-        _dl(s_rel_arg),
+-        scale_code,
+-        None if codebook_arg is None else _dl(codebook_arg),
+-        _dl(s_channel_arg),
+-        _dl(xs_arg),
+-        None if bias_arg is None else _dl(bias_arg),
+-        _dl(workspace),
+-        _dl(out),
+-        m,
+-        n,
+-        k,
+-        group_size,
+-        chunk_cols,
+-        DTYPE_TO_CODE[out_dtype],
+-        _stream(x),
+-    )
++    with torch.cuda.device(device):
++        _C.w4a8_int8_gemm_chunked(
++            _dl(xq),
++            _dl(qdata_arg),
++            _dl(s_rel_arg),
++            scale_code,
++            None if codebook_arg is None else _dl(codebook_arg),
++            _dl(s_channel_arg),
++            _dl(xs_arg),
++            None if bias_arg is None else _dl(bias_arg),
++            _dl(workspace),
++            _dl(out),
++            m,
++            n,
++            k,
++            group_size,
++            chunk_cols,
++            DTYPE_TO_CODE[out_dtype],
++            _stream(x),
++        )
+     return out.reshape(*orig_shape[:-1], n)
+ 
+ 
+diff --git a/comfy_kitchen/backends/hip/device_arch.h b/comfy_kitchen/backends/hip/device_arch.h
+index d5efd3b..47ac46a 100644
+--- a/comfy_kitchen/backends/hip/device_arch.h
++++ b/comfy_kitchen/backends/hip/device_arch.h
+@@ -42,4 +42,17 @@ inline bool use_nonduplicated_wmma_schedule() {
+     return cached_device_query<select_nonduplicated_wmma>();
+ }
+ 
++inline bool select_has_wmma(int device) {
++    hipDeviceProp_t properties{};
++    if (hipGetDeviceProperties(&properties, device) != hipSuccess) return false;
++    return std::strncmp(properties.gcnArchName, "gfx11", 5) == 0 ||
++        std::strncmp(properties.gcnArchName, "gfx12", 5) == 0;
++}
++
++// Matrix cores: the line the WMMA policies in mma.h are built on, and what the
++// INT8 GEMM dispatches on. RDNA2 and older take the SIMT v_dot4 path instead.
++inline bool device_has_wmma() {
++    return cached_device_query<select_has_wmma>();
++}
++
+ }  // namespace comfy::hip_backend
+diff --git a/comfy_kitchen/backends/hip/mma.h b/comfy_kitchen/backends/hip/mma.h
+index 3822e35..2832a46 100644
+--- a/comfy_kitchen/backends/hip/mma.h
++++ b/comfy_kitchen/backends/hip/mma.h
+@@ -73,6 +73,8 @@ __forceinline__ __device__ T wave_reduce_sum(T v) {
+ __forceinline__ __device__ int dot4_i8(int a, int b, int c) {
+ #if defined(COMFY_HAS_WMMA)
+     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
++#elif defined(__AMDGCN__)
++    return __builtin_amdgcn_sdot4(a, b, c, false);
+ #else
+     #pragma unroll
+     for (int i = 0; i < 4; ++i) {
+diff --git a/comfy_kitchen/backends/hip/ops/gemm_int8.hip b/comfy_kitchen/backends/hip/ops/gemm_int8.hip
+index 7740c27..cd50206 100644
+--- a/comfy_kitchen/backends/hip/ops/gemm_int8.hip
++++ b/comfy_kitchen/backends/hip/ops/gemm_int8.hip
+@@ -64,6 +64,222 @@ __global__ __launch_bounds__(256) void gemv_int8_kernel(
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// SIMT path (RDNA2 and older): no matrix cores, so the MMA is v_dot4c_i32_i8
++// (dot4_i8 in mma.h) over a square 8x8 register-tiled outer product.
++//
++// Tuned for RDNA2 Wave32 (e.g. Navi 23 / RX 6600, 28 CUs, 64 KB LDS/CU):
++// - 4x2 warp grid of 4x8-lane waves covering BM=128 x BN=128 (TM=8, TN=8).
++// - K-major transposed double-buffered LDS: As[2][16][128], Bs[2][16][128]
++//   = exact 32,768 bytes/block -> fits 2 full workgroups/CU (8 waves/SIMD)
++//   at <= 128 VGPRs/wave, cutting barriers from 2 to 1 per K-tile.
++// - Each inner K-step issues only 4 bank-conflict-free ds_read_b128 (int4)
++//   loads for 64 v_dot4c_i32_i8 ops (16.0 ops/LDS-read, zero RAW hazards).
++// - Hoisted epilogue scales/bias + aligned 64-bit/128-bit vectorized stores.
++// ---------------------------------------------------------------------------
++template <typename OutT>
++__forceinline__ __device__ OutT cast_gemm_out(float v) {
++    if constexpr (std::is_same_v<OutT, __half>) {
++        return __float2half(v);
++    } else {
++        return static_cast<OutT>(v);
++    }
++}
++
++template <typename Epi, typename OutT>
++__global__ __launch_bounds__(256, 2) void gemm_int8_simt_kernel(
++    const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, OutT* __restrict__ C,
++    int M, int N, int kbytes, int ldc, Epi epi) {
++
++    constexpr int BM = 128, BN = 128, BKB = 64, K4 = 16;
++    __shared__ __align__(16) int As[2][K4][BM];
++    __shared__ __align__(16) int Bs[2][K4][BN];
++
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int wm = warp >> 1; // 0..3
++    const int wn = warp & 1;  // 0..1
++    const int lm = lane >> 3; // 0..3
++    const int ln = lane & 7;  // 0..7
++
++    constexpr int kGroupM = 4;
++    const int blocks_n = gridDim.x;
++    const int blocks_m = gridDim.y;
++    const int bid = blockIdx.y * blocks_n + blockIdx.x;
++    const int per_group = kGroupM * blocks_n;
++    const int group = bid / per_group;
++    const int idx_in_group = bid - group * per_group;
++    const int group_rows = min(kGroupM, blocks_m - group * kGroupM);
++    const int m0 = (group * kGroupM + idx_in_group % group_rows) * BM;
++    const int n0 = (idx_in_group / group_rows) * BN;
++
++    const int a_off = wm * 32 + lm * 4;
++    const int b_off = wn * 64 + ln * 4;
++
++    // Precompute global load pointers once (2 x 16-byte chunks per thread per matrix).
++    const int r0 = tid >> 2;        // 0..63
++    const int r1 = r0 + 64;         // 64..127
++    const int kc = (tid & 3) * 16;  // 0, 16, 32, 48
++    const int k4_w = (tid & 3) * 4; // 0, 4, 8, 12
++
++    const bool a_v0 = (m0 + r0) < M;
++    const bool a_v1 = (m0 + r1) < M;
++    const bool b_v0 = (n0 + r0) < N;
++    const bool b_v1 = (n0 + r1) < N;
++    const uint8_t* a_p0 = A + static_cast<int64_t>(min(m0 + r0, M - 1)) * kbytes + kc;
++    const uint8_t* a_p1 = A + static_cast<int64_t>(min(m0 + r1, M - 1)) * kbytes + kc;
++    const uint8_t* b_p0 = B + static_cast<int64_t>(min(n0 + r0, N - 1)) * kbytes + kc;
++    const uint8_t* b_p1 = B + static_cast<int64_t>(min(n0 + r1, N - 1)) * kbytes + kc;
++
++    int acc[8][8];
++    #pragma unroll
++    for (int i = 0; i < 8; ++i)
++        #pragma unroll
++        for (int j = 0; j < 8; ++j) acc[i][j] = 0;
++
++    uint4 ra0, ra1, rb0, rb1;
++    auto load_ab = [&](int kb) {
++        const bool kv = (kb + kc) < kbytes;
++        ra0 = (a_v0 && kv) ? *reinterpret_cast<const uint4*>(a_p0 + kb) : make_uint4(0, 0, 0, 0);
++        ra1 = (a_v1 && kv) ? *reinterpret_cast<const uint4*>(a_p1 + kb) : make_uint4(0, 0, 0, 0);
++        rb0 = (b_v0 && kv) ? *reinterpret_cast<const uint4*>(b_p0 + kb) : make_uint4(0, 0, 0, 0);
++        rb1 = (b_v1 && kv) ? *reinterpret_cast<const uint4*>(b_p1 + kb) : make_uint4(0, 0, 0, 0);
++    };
++    auto store_ab = [&](int buf) {
++        As[buf][k4_w + 0][r0] = static_cast<int>(ra0.x);
++        As[buf][k4_w + 1][r0] = static_cast<int>(ra0.y);
++        As[buf][k4_w + 2][r0] = static_cast<int>(ra0.z);
++        As[buf][k4_w + 3][r0] = static_cast<int>(ra0.w);
++        As[buf][k4_w + 0][r1] = static_cast<int>(ra1.x);
++        As[buf][k4_w + 1][r1] = static_cast<int>(ra1.y);
++        As[buf][k4_w + 2][r1] = static_cast<int>(ra1.z);
++        As[buf][k4_w + 3][r1] = static_cast<int>(ra1.w);
++        Bs[buf][k4_w + 0][r0] = static_cast<int>(rb0.x);
++        Bs[buf][k4_w + 1][r0] = static_cast<int>(rb0.y);
++        Bs[buf][k4_w + 2][r0] = static_cast<int>(rb0.z);
++        Bs[buf][k4_w + 3][r0] = static_cast<int>(rb0.w);
++        Bs[buf][k4_w + 0][r1] = static_cast<int>(rb1.x);
++        Bs[buf][k4_w + 1][r1] = static_cast<int>(rb1.y);
++        Bs[buf][k4_w + 2][r1] = static_cast<int>(rb1.z);
++        Bs[buf][k4_w + 3][r1] = static_cast<int>(rb1.w);
++    };
++
++    if (kbytes > 0) {
++        load_ab(0);
++        store_ab(0);
++        __syncthreads();
++    }
++
++    int cur_buf = 0;
++    for (int kb0 = 0; kb0 < kbytes; kb0 += BKB) {
++        const int knext = kb0 + BKB;
++        const bool has_next = knext < kbytes;
++        if (has_next) load_ab(knext);
++
++        const int* ap = &As[cur_buf][0][a_off];
++        const int* bp = &Bs[cur_buf][0][b_off];
++
++        #pragma unroll 2
++        for (int k = 0; k < K4; ++k) {
++            const int4 a0 = *reinterpret_cast<const int4*>(ap);
++            const int4 a1 = *reinterpret_cast<const int4*>(ap + 16);
++            const int4 b0 = *reinterpret_cast<const int4*>(bp);
++            const int4 b1 = *reinterpret_cast<const int4*>(bp + 32);
++            ap += BM;
++            bp += BN;
++            const int a8[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
++            const int b8[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
++            #pragma unroll
++            for (int i = 0; i < 8; ++i)
++                #pragma unroll
++                for (int j = 0; j < 8; ++j)
++                    acc[i][j] = dot4_i8(a8[i], b8[j], acc[i][j]);
++        }
++
++        if (has_next) {
++            const int nxt_buf = cur_buf ^ 1;
++            store_ab(nxt_buf);
++            __syncthreads();
++            cur_buf = nxt_buf;
++        }
++    }
++
++    // Hoisted epilogue: load column scales/bias once across all 8 rows.
++    float col_s[8], col_b[8];
++    const int cols[8] = {
++        n0 + b_off + 0, n0 + b_off + 1, n0 + b_off + 2, n0 + b_off + 3,
++        n0 + b_off + 32, n0 + b_off + 33, n0 + b_off + 34, n0 + b_off + 35
++    };
++    #pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const int col = cols[j];
++        if constexpr (std::is_same_v<Epi, EpiRowwiseNoBias>) {
++            col_s[j] = (col < N) ? epi.scale_b[col] : 0.0f;
++            col_b[j] = 0.0f;
++        } else {
++            col_s[j] = (col < N) ? epi.scale_b[col * epi.scale_b_stride] : 0.0f;
++            col_b[j] = (col < N && epi.bias) ? load_scalar(epi.bias, epi.bias_code, col) : 0.0f;
++        }
++    }
++
++    const int rows[8] = {
++        m0 + a_off + 0, m0 + a_off + 1, m0 + a_off + 2, m0 + a_off + 3,
++        m0 + a_off + 16, m0 + a_off + 17, m0 + a_off + 18, m0 + a_off + 19
++    };
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const int r = rows[i];
++        if (r >= M) continue;
++        const float rs = epi.scale_a[r];
++        OutT* crow = C + static_cast<int64_t>(r) * ldc;
++        const bool vec_ok = (cols[7] < N) &&
++            ((reinterpret_cast<uintptr_t>(crow + cols[0]) & (sizeof(OutT) * 4 - 1)) == 0);
++        if (vec_ok && sizeof(OutT) == 2) {
++            OutT h0[4], h1[4];
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                float v0 = (static_cast<float>(acc[i][j]) * rs) * col_s[j];
++                float v1 = (static_cast<float>(acc[i][j + 4]) * rs) * col_s[j + 4];
++                if constexpr (!std::is_same_v<Epi, EpiRowwiseNoBias>) {
++                    v0 += col_b[j];
++                    v1 += col_b[j + 4];
++                }
++                h0[j] = cast_gemm_out<OutT>(v0);
++                h1[j] = cast_gemm_out<OutT>(v1);
++            }
++            *reinterpret_cast<uint2*>(crow + cols[0]) = *reinterpret_cast<const uint2*>(h0);
++            *reinterpret_cast<uint2*>(crow + cols[4]) = *reinterpret_cast<const uint2*>(h1);
++        } else {
++            #pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                if (cols[j] < N) {
++                    float v = (static_cast<float>(acc[i][j]) * rs) * col_s[j];
++                    if constexpr (!std::is_same_v<Epi, EpiRowwiseNoBias>) {
++                        v += col_b[j];
++                    }
++                    crow[cols[j]] = cast_gemm_out<OutT>(v);
++                }
++            }
++        }
++    }
++}
++
++template <typename OutT>
++static void launch_int8_simt(const uint8_t* A, const uint8_t* B, OutT* C, int M, int N, int K,
++                             int ldc, EpiRowwise epi, hipStream_t stream) {
++    constexpr int BM = 128, BN = 128;
++    dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
++    if (epi.bias == nullptr && epi.scale_b_stride == 1) {
++        EpiRowwiseNoBias no_bias{epi.scale_a, epi.scale_b};
++        gemm_int8_simt_kernel<EpiRowwiseNoBias, OutT>
++            <<<grid, 256, 0, stream>>>(A, B, C, M, N, K, ldc, no_bias);
++    } else {
++        gemm_int8_simt_kernel<EpiRowwise, OutT>
++            <<<grid, 256, 0, stream>>>(A, B, C, M, N, K, ldc, epi);
++    }
++}
++
+ template <typename OutT>
+ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N, int K, int ldc,
+                         EpiRowwise epi, hipStream_t stream) {
+@@ -76,7 +292,11 @@ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N,
+         gemv_int8_kernel<false><<<grid, block, 0, stream>>>(Au, Bu, C, M, N, K, ldc, epi);
+         return;
+     }
+-    launch_gemm_wmma<MmaInt8, EpiRowwise, OutT>(Au, Bu, C, M, N, K, ldc, epi, stream);
++    if (device_has_wmma()) {
++        launch_gemm_wmma<MmaInt8, EpiRowwise, OutT>(Au, Bu, C, M, N, K, ldc, epi, stream);
++        return;
++    }
++    launch_int8_simt(Au, Bu, C, M, N, K, ldc, epi, stream);
+ }
+ 
+ }  // namespace comfy::hip_backend
+diff --git a/setup.py b/setup.py
+index cacc3aa..50e4b34 100644
+--- a/setup.py
++++ b/setup.py
+@@ -246,7 +246,7 @@ class CMakeBuildExt(build_ext):
+ 
+         build_args = ["--config", config]
+ 
+-        max_jobs = os.cpu_count() or 1
++        max_jobs = int(os.environ.get("MAX_JOBS", os.cpu_count() or 1))
+         build_args.extend(["--parallel", str(max_jobs)])
+ 
+         # Run CMake configure
