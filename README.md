@@ -6,7 +6,7 @@ Low-level HIP/ROCm optimization stack for quantized DiT models (`INT8`, `W6A8`, 
 
 | Benchmark | Before | After |
 | :--- | :---: | :---: |
-| Krea2 (`Fine_V7_INT8`) KSampler | `~17.0 s/it` | **`12.71 s/it`** |
+| Krea2 Turbo INT8 (finetunes) KSampler | `~17.0 s/it` | **`12.71 s/it`** |
 | Krea2 full image (warm, Tiled VAE) | `~160–180 s` | **`104.6 s`** |
 | Periodic `15–16 s` pinned-memory spikes | Every 3–4 steps | **Eliminated (`evict=0`)** |
 | Bypass LoRA extra VRAM (MLP, rank 32) | `+504 MB` | **`+0.49 MB`** (`2.7×` faster on 2 LoRAs) |
